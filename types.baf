@@ -410,16 +410,6 @@ pub fn (n Nullable<T>) get() (T, bool) {
 	}
 }
 
-// unwrap_or returns the contained value, or fallback when n is `.null`.
-pub fn (n Nullable<T>) unwrap_or(fallback T) T {
-	switch n {
-	case .null:
-		return fallback
-	case .value(v):
-		return v
-	}
-}
-
 // encode_pg encodes `.null` as SQL NULL and `.value(v)` via `to_value`.
 pub fn (n Nullable<T>) encode_pg() (Value, error) {
 	switch n {

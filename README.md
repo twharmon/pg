@@ -33,7 +33,7 @@ type User struct {
 
 fn list_users(pool *pg.Pool) error {
 	try for user := range pool.query<User>("SELECT user_id, name, bio FROM users ORDER BY user_id") {
-		fmt.printf("%d: %s (%s)\n", user.id, user.name, user.bio.unwrap_or("none"))
+		fmt.printf("%d: %s (%s)\n", user.id, user.name, user.bio.get() or "none")
 	}
 	return nil
 }
@@ -62,7 +62,7 @@ fn main() error {
 }
 ```
 
-`Nullable<T>` defaults to `.null`. Use `pg.Nullable<str>.value("hello")` to bind a present value or `pg.Nullable<str>.null` to bind SQL NULL. Read the value with `get()`, `unwrap_or(fallback)`, or check for SQL NULL with `is_null()`.
+`Nullable<T>` defaults to `.null`. Use `pg.Nullable<str>.value("hello")` to bind a present value or `pg.Nullable<str>.null` to bind SQL NULL. Read the value with `get()`, provide a fallback with `user.bio.get() or "none"`, or check for SQL NULL with `is_null()`.
 
 Typed queries match public struct fields to returned column names regardless of column order. Use `@pg.Column{name: "..."}` to override the name or `@pg.Column{skip: true}` to skip a field. Missing or ambiguous mapped columns return an error. Extra result columns are ignored.
 
@@ -79,7 +79,7 @@ fn list_users_raw(pool *pg.Pool) error {
 		id := try row.scan<i64>()
 		name := try row.scan<str>()
 		bio := try row.scan<pg.Nullable<str>>()
-		fmt.printf("%d: %s (%s)\n", id, name, bio.unwrap_or("none"))
+		fmt.printf("%d: %s (%s)\n", id, name, bio.get() or "none")
 	}
 	return nil
 }

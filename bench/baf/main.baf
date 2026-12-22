@@ -80,8 +80,7 @@ fn rows_checksum(rows iter.TrySeq<BenchUser>) (u64, i64, error) {
 	sum := u64(0)
 	count := i64(0)
 	try for user := range rows {
-		has_bio := !user.bio.is_null()
-		bio_str := user.bio.unwrap_or("")
+		bio_str, has_bio := user.bio.get()
 		sum = (sum + mix_row(user.id, user.name, has_bio, bio_str, user.score, user.active)) & mask
 		count++
 	}
