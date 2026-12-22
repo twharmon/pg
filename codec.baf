@@ -712,7 +712,7 @@ fn check_u_range(n u64, max u64, name str) error {
 	return nil
 }
 
-// Monomorphized value decoder used by `Nullable<T>.decode_pg` and `assign_nullable<T>`.
+// Monomorphized value decoder used by typed scans and `Nullable<T>.decode_pg`.
 fn assign_value<T>(dst *T, val Value) error {
 	comptime if implements<*T, Decoder>() {
 		return dst.decode_pg(val)
@@ -790,188 +790,6 @@ fn assign_value<T>(dst *T, val Value) error {
 	} else {
 		return errors.new("pg: unsupported scan destination type")
 	}
-}
-
-fn assign_any(dst any, val Value) error {
-	switch type p := dst {
-	case nil:
-		return errors.new("pg: scan destination is nil")
-	case Decoder:
-		return p.decode_pg(val)
-	case *Value:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		*p = val
-		return nil
-	case *bool:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		*p = try value_to_bool(val)
-		return nil
-	case *i8:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		n := try value_to_i64(val)
-		try check_i_range(n, -128, 127, "i8")
-		*p = i8(n)
-		return nil
-	case *i16:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		n := try value_to_i64(val)
-		try check_i_range(n, -32768, 32767, "i16")
-		*p = i16(n)
-		return nil
-	case *i32:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		n := try value_to_i64(val)
-		try check_i_range(n, -2147483648, 2147483647, "i32")
-		*p = i32(n)
-		return nil
-	case *i64:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		*p = try value_to_i64(val)
-		return nil
-	case *u8:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		n := try value_to_u64(val)
-		try check_u_range(n, 255, "u8")
-		*p = u8(n)
-		return nil
-	case *u16:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		n := try value_to_u64(val)
-		try check_u_range(n, 65535, "u16")
-		*p = u16(n)
-		return nil
-	case *u32:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		n := try value_to_u64(val)
-		try check_u_range(n, 4294967295, "u32")
-		*p = u32(n)
-		return nil
-	case *u64:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		*p = try value_to_u64(val)
-		return nil
-	case *f32:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		*p = f32(try value_to_f64(val))
-		return nil
-	case *f64:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		*p = try value_to_f64(val)
-		return nil
-	case *str:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		*p = try value_to_str(val)
-		return nil
-	case *[]u8:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		*p = try value_to_bytes(val)
-		return nil
-	case *[16]u8:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		*p = try value_to_uuid(val)
-		return nil
-	case *time.Time:
-		if p == nil {
-			return errors.new("pg: scan destination pointer is nil")
-		}
-		*p = try value_to_time(val)
-		return nil
-	case **bool:
-		return assign_nullable<bool>(p, val)
-	case **i8:
-		return assign_nullable<i8>(p, val)
-	case **i16:
-		return assign_nullable<i16>(p, val)
-	case **i32:
-		return assign_nullable<i32>(p, val)
-	case **i64:
-		return assign_nullable<i64>(p, val)
-	case **u8:
-		return assign_nullable<u8>(p, val)
-	case **u16:
-		return assign_nullable<u16>(p, val)
-	case **u32:
-		return assign_nullable<u32>(p, val)
-	case **u64:
-		return assign_nullable<u64>(p, val)
-	case **f32:
-		return assign_nullable<f32>(p, val)
-	case **f64:
-		return assign_nullable<f64>(p, val)
-	case **str:
-		return assign_nullable<str>(p, val)
-	case **[]u8:
-		return assign_nullable<[]u8>(p, val)
-	case **[16]u8:
-		return assign_nullable<[16]u8>(p, val)
-	case **time.Time:
-		return assign_nullable<time.Time>(p, val)
-	default:
-		return errors.new("pg: unsupported scan destination pointer type")
-	}
-}
-
-fn assign_nullable<T>(dst **T, val Value) error {
-	if dst == nil {
-		return errors.new("pg: scan destination pointer is nil")
-	}
-	switch val {
-	case .null:
-		*dst = nil
-		return nil
-	default:
-		p := new(T)
-		try assign_value(p, val)
-		*dst = p
-		return nil
-	}
-}
-
-fn scan_fields(cols []ColumnDesc, fields []data_field, dst []any) error {
-	if len(dst) != len(fields) {
-		return errors.new("pg: scan argument count does not match column count")
-	}
-	for i := 0; i < len(dst); i++ {
-		if handled, err := scan_field_fast(cols[i], fields[i], dst[i]); handled {
-			if err != nil {
-				return err
-			}
-			continue
-		}
-		val := try decode_pg_value(fields[i].data, fields[i].is_null, cols[i])
-		try assign_any(dst[i], val)
-	}
-	return nil
 }
 
 // Fast-path byte-slice decoding & direct parameter encoding.
@@ -1142,169 +960,78 @@ fn is_text_like_oid(oid u32) bool {
 	return oid == oid_text || oid == oid_varchar || oid == oid_bpchar || oid == oid_name || oid == oid_char
 }
 
-fn scan_field_fast(col ColumnDesc, field data_field, dst any) (bool, error) {
-	switch type p := dst {
-	case *i64:
-		if p == nil {
-			return true, errors.new("pg: scan destination pointer is nil")
-		}
+// scan_field_direct specializes the common decoders for concrete destination types.
+// Both typed queries and sequential scans use these fast paths.
+fn scan_field_direct<T>(col ColumnDesc, field data_field, dst *T) (bool, error) {
+	if dst == nil {
+		return true, errors.new("pg: scan destination pointer is nil")
+	}
+	comptime if is_same<T, i64>() || is_same<T, i32>() || is_same<T, i16>() {
 		if field.is_null {
 			return true, errors.new("pg: cannot scan NULL into integer")
 		}
 		n, ok, err := decode_int_direct(col, field.data)
-		if !ok {
-			return false, nil
+		if !ok || err != nil {
+			return ok, err
 		}
-		if err != nil {
-			return true, err
+		comptime if is_same<T, i32>() {
+			try check_i_range(n, -2147483648, 2147483647, "i32")
+		} else comptime if is_same<T, i16>() {
+			try check_i_range(n, -32768, 32767, "i16")
 		}
-		*p = n
+		*dst = T(n)
 		return true, nil
-	case *i32:
-		if p == nil {
-			return true, errors.new("pg: scan destination pointer is nil")
-		}
-		if field.is_null {
-			return true, errors.new("pg: cannot scan NULL into integer")
-		}
-		n, ok, err := decode_int_direct(col, field.data)
-		if !ok {
-			return false, nil
-		}
-		if err != nil {
-			return true, err
-		}
-		try check_i_range(n, -2147483648, 2147483647, "i32")
-		*p = i32(n)
-		return true, nil
-	case *i16:
-		if p == nil {
-			return true, errors.new("pg: scan destination pointer is nil")
-		}
-		if field.is_null {
-			return true, errors.new("pg: cannot scan NULL into integer")
-		}
-		n, ok, err := decode_int_direct(col, field.data)
-		if !ok {
-			return false, nil
-		}
-		if err != nil {
-			return true, err
-		}
-		try check_i_range(n, -32768, 32767, "i16")
-		*p = i16(n)
-		return true, nil
-	case *f64:
-		if p == nil {
-			return true, errors.new("pg: scan destination pointer is nil")
-		}
+	} else comptime if is_same<T, f64>() {
 		if field.is_null {
 			return true, errors.new("pg: cannot scan NULL into float")
 		}
 		f, ok, err := decode_f64_direct(col, field.data)
-		if !ok {
-			return false, nil
+		if !ok || err != nil {
+			return ok, err
 		}
-		if err != nil {
-			return true, err
-		}
-		*p = f
+		*dst = f
 		return true, nil
-	case *bool:
-		if p == nil {
-			return true, errors.new("pg: scan destination pointer is nil")
-		}
+	} else comptime if is_same<T, bool>() {
 		if field.is_null {
 			return true, errors.new("pg: cannot scan NULL into bool")
 		}
 		b, ok, err := decode_bool_direct(col, field.data)
-		if !ok {
-			return false, nil
+		if !ok || err != nil {
+			return ok, err
 		}
-		if err != nil {
-			return true, err
-		}
-		*p = b
+		*dst = b
 		return true, nil
-	case *str:
-		if p == nil {
-			return true, errors.new("pg: scan destination pointer is nil")
-		}
+	} else comptime if is_same<T, str>() {
 		if field.is_null {
 			return true, errors.new("pg: cannot scan NULL into str")
 		}
 		if is_text_like_oid(col.type_oid) {
-			*p = str(field.data)
+			*dst = str(field.data)
 			return true, nil
 		}
-		return false, nil
-	case *Nullable<str>:
-		if p == nil {
-			return true, errors.new("pg: scan destination pointer is nil")
-		}
-		if field.is_null {
-			*p = .null
-			return true, nil
-		}
-		if is_text_like_oid(col.type_oid) {
-			*p = .value(str(field.data))
-			return true, nil
-		}
-		return false, nil
-	case *Nullable<i64>:
-		if p == nil {
-			return true, errors.new("pg: scan destination pointer is nil")
-		}
-		if field.is_null {
-			*p = .null
-			return true, nil
-		}
-		n, ok, err := decode_int_direct(col, field.data)
-		if !ok {
-			return false, nil
-		}
-		if err != nil {
-			return true, err
-		}
-		*p = .value(n)
-		return true, nil
-	case *Nullable<f64>:
-		if p == nil {
-			return true, errors.new("pg: scan destination pointer is nil")
-		}
-		if field.is_null {
-			*p = .null
-			return true, nil
-		}
-		f, ok, err := decode_f64_direct(col, field.data)
-		if !ok {
-			return false, nil
-		}
-		if err != nil {
-			return true, err
-		}
-		*p = .value(f)
-		return true, nil
-	case *Nullable<bool>:
-		if p == nil {
-			return true, errors.new("pg: scan destination pointer is nil")
-		}
-		if field.is_null {
-			*p = .null
-			return true, nil
-		}
-		b, ok, err := decode_bool_direct(col, field.data)
-		if !ok {
-			return false, nil
-		}
-		if err != nil {
-			return true, err
-		}
-		*p = .value(b)
-		return true, nil
-	default:
-		return false, nil
+	} else comptime if is_same<T, Nullable<str>>() {
+		return scan_nullable_direct<str>(col, field, dst)
+	} else comptime if is_same<T, Nullable<i64>>() {
+		return scan_nullable_direct<i64>(col, field, dst)
+	} else comptime if is_same<T, Nullable<f64>>() {
+		return scan_nullable_direct<f64>(col, field, dst)
+	} else comptime if is_same<T, Nullable<bool>>() {
+		return scan_nullable_direct<bool>(col, field, dst)
 	}
+	return false, nil
+}
+
+fn scan_nullable_direct<T>(col ColumnDesc, field data_field, dst *Nullable<T>) (bool, error) {
+	if field.is_null {
+		*dst = .null
+		return true, nil
+	}
+	var value T
+	ok, err := scan_field_direct(col, field, &value)
+	if ok && err == nil {
+		*dst = .value(value)
+	}
+	return ok, err
 }
 
 fn oid_supports_binary_result(oid u32) bool {

@@ -1,5 +1,6 @@
 import (
 	"fmt"
+	"iter"
 	"os"
 	pg "github.com/twharmon/pg"
 	"slices"
@@ -66,25 +67,23 @@ fn min_i64(a i64, b i64) i64 {
 	return b
 }
 
-fn scan_rows_checksum(rows *pg.Rows) (u64, i64, error) {
-	defer rows.close()
+type BenchUser struct {
+	pub id     i64
+	pub name   str
+	pub bio    pg.Nullable<str>
+	pub score  f64
+	pub active bool
+}
+
+fn rows_checksum(rows iter.TrySeq<BenchUser>) (u64, i64, error) {
 	mask := hash_mask()
 	sum := u64(0)
 	count := i64(0)
-	for rows.next() {
-		var id i64
-		var name str
-		var bio pg.Nullable<str>
-		var score f64
-		var active bool
-		try rows.scan(&id, &name, &bio, &score, &active)
-		has_bio := !bio.is_null()
-		bio_str := bio.unwrap_or("")
-		sum = (sum + mix_row(id, name, has_bio, bio_str, score, active)) & mask
+	try for user := range rows {
+		has_bio := !user.bio.is_null()
+		bio_str := user.bio.unwrap_or("")
+		sum = (sum + mix_row(user.id, user.name, has_bio, bio_str, user.score, user.active)) & mask
 		count++
-	}
-	if err := rows.err(); err != nil {
-		return 0, 0, err
 	}
 	return sum, count, nil
 }
@@ -149,8 +148,8 @@ fn run_pool_case(
 	defer pool.close()
 
 	for i := i64(0); i < warmup; i++ {
-		rows := try pool.query(sql_select_1, (i % seed_row_count) + 1)
-		_, _ = try scan_rows_checksum(rows)
+		rows := pool.query<BenchUser>(sql_select_1, (i % seed_row_count) + 1)
+		_, _ = try rows_checksum(rows)
 	}
 
 	mask := hash_mask()
@@ -170,8 +169,8 @@ fn run_pool_case(
 				for i := i64(0); i < iters_per_worker; i++ {
 					id := ((wid * iters_per_worker + i) % seed_row_count) + 1
 					t0 := time.monotonic_now()
-					rows := try pool.query(sql_select_1, id)
-					h, _ := try scan_rows_checksum(rows)
+					rows := pool.query<BenchUser>(sql_select_1, id)
+					h, _ := try rows_checksum(rows)
 					lats[i] = time.monotonic_now() - t0
 					sum = (sum + h) & mask
 				}
@@ -302,8 +301,8 @@ fn main() error {
 
 	if want_case(filter, "query_1row") {
 		try run_single("query_1row", iters, warmup, (i i64) (u64, error) => {
-			rows := try conn.query(sql_select_1, (i % seed_row_count) + 1)
-			h, _ := try scan_rows_checksum(rows)
+			rows := conn.query<BenchUser>(sql_select_1, (i % seed_row_count) + 1)
+			h, _ := try rows_checksum(rows)
 			return h, nil
 		})
 	}
@@ -312,8 +311,8 @@ fn main() error {
 		stmt := try conn.prepare(sql_select_1)
 		defer stmt.close()
 		try run_single("prep_1row", iters, warmup, (i i64) (u64, error) => {
-			rows := try stmt.query((i % seed_row_count) + 1)
-			h, _ := try scan_rows_checksum(rows)
+			rows := stmt.query<BenchUser>((i % seed_row_count) + 1)
+			h, _ := try rows_checksum(rows)
 			return h, nil
 		})
 	}
@@ -321,8 +320,8 @@ fn main() error {
 	many_iters := max_i64(200, iters / 5)
 	if want_case(filter, "query_100rows") {
 		try run_single("query_100rows", many_iters, min_i64(warmup, 20), (i i64) (u64, error) => {
-			rows := try conn.query(sql_select_many, i64(100))
-			h, _ := try scan_rows_checksum(rows)
+			rows := conn.query<BenchUser>(sql_select_many, i64(100))
+			h, _ := try rows_checksum(rows)
 			return h, nil
 		})
 	}
@@ -333,8 +332,8 @@ fn main() error {
 
 		if want_case(filter, "prep_100rows") {
 			try run_single("prep_100rows", many_iters, min_i64(warmup, 20), (i i64) (u64, error) => {
-				rows := try stmt_many.query(i64(100))
-				h, _ := try scan_rows_checksum(rows)
+				rows := stmt_many.query<BenchUser>(i64(100))
+				h, _ := try rows_checksum(rows)
 				return h, nil
 			})
 		}
@@ -342,8 +341,8 @@ fn main() error {
 		big_iters := max_i64(100, iters / 10)
 		if want_case(filter, "prep_1000rows") {
 			try run_single("prep_1000rows", big_iters, min_i64(warmup, 10), (i i64) (u64, error) => {
-				rows := try stmt_many.query(i64(1000))
-				h, _ := try scan_rows_checksum(rows)
+				rows := stmt_many.query<BenchUser>(i64(1000))
+				h, _ := try rows_checksum(rows)
 				return h, nil
 			})
 		}

@@ -1,0 +1,127 @@
+import (
+	"errors"
+	"iter"
+)
+
+// Column overrides the result column name for a public struct field or skips it.
+pub attr type Column struct {
+	pub name str
+	pub skip bool
+}
+
+// query lazily executes SQL and streams rows into structs of type T using their
+// public field names and Column attributes. Use `try for` to iterate results.
+pub fn (c *Conn) query<T>(sql str, args ...any) iter.TrySeq<T> {
+	return yield => {
+		rows := try c.query_raw(sql, ...args)
+		return consume_typed<T>(rows, yield)
+	}
+}
+
+// query lazily acquires a connection and streams typed rows. It releases the
+// connection when iteration ends, including on an early break or return.
+pub fn (p *Pool) query<T>(sql str, args ...any) iter.TrySeq<T> {
+	return yield => {
+		rows := try p.query_raw(sql, ...args)
+		return consume_typed<T>(rows, yield)
+	}
+}
+
+// query streams typed rows from SQL executed within the transaction.
+pub fn (tx *Tx) query<T>(sql str, args ...any) iter.TrySeq<T> {
+	return yield => {
+		rows := try tx.query_raw(sql, ...args)
+		return consume_typed<T>(rows, yield)
+	}
+}
+
+// query streams typed rows from the prepared statement.
+pub fn (s *Stmt) query<T>(args ...any) iter.TrySeq<T> {
+	return yield => {
+		rows := try s.query_raw(...args)
+		return consume_typed<T>(rows, yield)
+	}
+}
+
+fn consume_typed<T>(rows *Rows, yield fn(T) bool) error {
+	if rows.err() != nil {
+		return rows.close()
+	}
+	err := visit_typed<T>(rows, yield)
+	return rows.close_with_error(err)
+}
+
+fn find_column(cols []ColumnDesc, name str) (i64, error) {
+	index := i64(-1)
+	for i, col := range cols {
+		if col.name == name {
+			if index >= 0 {
+				return -1, errors.new("pg: ambiguous column " + name)
+			}
+			index = i
+		}
+	}
+	if index < 0 {
+		return -1, errors.new("pg: missing column " + name)
+	}
+	return index, nil
+}
+
+// Resolve column names once per result set. The indices are consumed in struct
+// field order by the compiler-specialized decoder.
+fn typed_column_indices<T>(cols []ColumnDesc) ([]i64, error) {
+	comptime if is_struct<T>() {
+		indices := make([]i64, 0, len(cols))
+		comptime for f := range fields_of<T>() {
+			comptime if f.is_pub && !f.attr<Column>().skip {
+				const name = f.attr<Column>().name
+				comptime if name != "" {
+					index := try find_column(cols, name)
+					indices = append(indices, index)
+				} else {
+					index := try find_column(cols, f.name)
+					indices = append(indices, index)
+				}
+			}
+		}
+		return indices, nil
+	} else {
+		return nil, errors.new("pg: mapped row type must be a struct")
+	}
+}
+
+fn decode_typed_column<T>(col ColumnDesc, field data_field, dst *T) error {
+	handled, err := scan_field_direct(col, field, dst)
+	try err
+	if handled {
+		return nil
+	}
+	val := try decode_pg_value(field.data, field.is_null, col)
+	return assign_value(dst, val)
+}
+
+fn decode_typed_row<T>(rows *Rows, indices []i64) (T, error) {
+	var row T
+	i := i64(0)
+	comptime if is_struct<T>() {
+		comptime for f := range fields_of<T>() {
+			comptime if f.is_pub && !f.attr<Column>().skip {
+				col := indices[i]
+				try decode_typed_column(rows.cols[col], rows.cur_row[col], f.ptr(&row))
+				i++
+			}
+		}
+	}
+	return row, nil
+}
+
+fn visit_typed<T>(rows *Rows, yield fn(T) bool) error {
+	indices := try typed_column_indices<T>(rows.cols)
+	for rows.next() {
+		row := try decode_typed_row<T>(rows, indices)
+		if !yield(row) {
+			break
+		}
+	}
+	return rows.err()
+}

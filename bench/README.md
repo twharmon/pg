@@ -31,7 +31,7 @@ BAF_BIN=/path/to/baf ./bench/run.sh --iters 5000 --warmup 200 --pool-max 8 --cas
 
 ## Drivers Compared
 
-- **`baf`**: `github.com/twharmon/pg` (default per-connection statement cache + binary format for supported OIDs), compiled with `baf build --optimized --cpu native`.
+- **`baf`**: `github.com/twharmon/pg` (default per-connection statement cache, binary format for supported OIDs, and compile-time struct decoding via `query<T>()`), compiled with `baf build --optimized --cpu native`.
 - **`pgx-exec`**: `pgx/v5` with `QueryExecModeExec` (extended protocol, unnamed statement, text format, caches disabled).
 - **`pgx-default`**: `pgx/v5` default (`QueryExecModeCacheStatement`: automatic statement cache + binary format for known OIDs).
 
@@ -56,4 +56,4 @@ All row-returning cases compute a commutative checksum across every decoded colu
 
 ## Compiler Note
 
-`github.com/twharmon/pg` uses generic enums (`pub type Nullable<T> enum`). `bench/run.sh` uses `$BAF_BIN` if set, otherwise `baf` on `PATH` if it can check the repo, otherwise `../baf/build/compiler/baf` with matching `BAF_STD_DIR` and `BAF_RUNTIME_LIB`.
+`github.com/twharmon/pg` uses generic enums (`pub type Nullable<T> enum`) and fallible push iterators. `bench/run.sh` uses `$BAF_BIN` if set, otherwise `baf` on `PATH` if it can check the repo, otherwise `../baf/build/compiler/baf` with matching `BAF_STD_DIR` and `BAF_RUNTIME_LIB`.

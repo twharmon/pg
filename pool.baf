@@ -239,11 +239,11 @@ pub fn (p *Pool) exec(sql str, args ...any) (CommandTag, error) {
 	return tag, err
 }
 
-// query acquires a connection and executes a SQL query.
+// query_raw acquires a connection and executes a SQL query.
 // The connection is returned to the pool when `rows.close()` completes or iteration ends.
-pub fn (p *Pool) query(sql str, args ...any) (*Rows, error) {
+pub fn (p *Pool) query_raw(sql str, args ...any) (*Rows, error) {
 	c := try p.acquire()
-	rows, err := c.query(sql, ...args)
+	rows, err := c.query_raw(sql, ...args)
 	if err != nil {
 		p.release(c)
 		return nil, err

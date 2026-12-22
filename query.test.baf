@@ -1,0 +1,168 @@
+import (
+	"errors"
+	"task"
+	"testing"
+)
+
+type fallible_user struct {
+	pub name str
+	@Column{name: "user_id"}
+	pub id  i64
+	pub bio Nullable<str>
+	@Column{skip: true}
+	pub skipped str
+	hidden      str
+}
+
+type fallible_wrong struct {
+	pub name i64
+}
+
+type fallible_missing struct {
+	pub missing i64
+}
+
+fn test_typed_column_mapping(t *testing.T) void {
+	cols := []ColumnDesc{{name: "user_id"}, {name: "unused"}, {name: "bio"}, {name: "name"}}
+	indices, err := typed_column_indices<fallible_user>(cols)
+	t.assert(err == nil && len(indices) == 3 && indices[0] == 3 && indices[1] == 0 && indices[2] == 2, "mapped column order mismatch")
+	_, err = typed_column_indices<fallible_user>(append(cols, ColumnDesc{name: "name"}))
+	t.assert(err != nil, "duplicate mapped result column must be rejected")
+}
+
+fn run_late_error_iteration(pool *Pool, count *i64, stop_early bool) error {
+	try for user := range pool.query<fallible_user>("SELECT FAIL_LATE") {
+		*count += user.id
+		if stop_early {
+			break
+		}
+	}
+	return nil
+}
+
+fn run_late_error_return(pool *Pool, count *i64) (i64, error) {
+	try for user := range pool.query<fallible_user>("SELECT FAIL_LATE") {
+		*count += user.id
+		return user.id, nil
+	}
+	return 0, nil
+}
+
+fn run_late_error_body(pool *Pool, own_error error) error {
+	try for user := range pool.query<fallible_user>("SELECT FAIL_LATE") {
+		_ = user
+		return own_error
+	}
+	return nil
+}
+
+fn verify_fallible_mapped_query(t *testing.T, pool *Pool) error {
+	seq := pool.query<fallible_user>("SELECT user_id, name, bio FROM users")
+	t.assert(pool.stats().acquired_conns == 0, "iterator construction must not acquire")
+	var names []str
+	try for user := range seq {
+		names = append(names, user.name)
+		t.assert(user.id == len(names), "field alias/order incorrect")
+		t.assert(user.bio.is_null() == (user.id == 2), "nullable value incorrect")
+		t.assert(user.skipped == "" && user.hidden == "", "unmapped fields must remain zero")
+	}
+	t.assert(len(names) == 2 && names[0] == "alice" && names[1] == "bob", "wrong rows")
+	t.assert(pool.stats().idle_conns == 1, "connection must be released")
+	try for user := range pool.query<fallible_user>("SELECT user_id, name, bio FROM users") {
+		t.assert(user.id == 1, "wrong first row")
+		break
+	}
+	t.assert(pool.stats().idle_conns == 1, "break must release connection")
+	return nil
+}
+
+fn query_error_fallible(pool *Pool) error {
+	try for range pool.query<fallible_user>("SELECT DUP") {}
+	return nil
+}
+
+fn decode_error_fallible(pool *Pool) error {
+	try for range pool.query<fallible_wrong>("SELECT user_id, name, bio FROM users") {}
+	return nil
+}
+
+fn map_error_fallible(pool *Pool) error {
+	try for range pool.query<fallible_missing>("SELECT user_id, name, bio FROM users") {}
+	return nil
+}
+
+fn verify_fallible_mapped_error_cases(t *testing.T, pool *Pool) error {
+	var count i64
+	err := run_late_error_iteration(pool, &count, false)
+	e, ok := errors.as<*Error>(err)
+	t.assert(count == 1 && ok && e.code == "22012", "late database error must propagate")
+	count = 0
+	err = run_late_error_iteration(pool, &count, true)
+	e, ok = errors.as<*Error>(err)
+	t.assert(count == 1 && ok && e.code == "22012", "error during drain after break must propagate")
+	count = 0
+	val, err2 := run_late_error_return(pool, &count)
+	e, ok = errors.as<*Error>(err2)
+	t.assert(count == 1 && val == 0 && ok && e.code == "22012", "drain error must override successful return")
+	sentinel := errors.new("body error")
+	t.assert(run_late_error_body(pool, sentinel) == sentinel, "body error must take precedence")
+	e, ok = errors.as<*Error>(query_error_fallible(pool))
+	t.assert(ok && e.code == "23505", "opening query error must propagate")
+	t.assert(decode_error_fallible(pool) != nil, "decoding error must propagate")
+	t.assert(map_error_fallible(pool) != nil, "mapping error must propagate")
+	t.assert(pool.stats().idle_conns == 1, "errors must release connection")
+	raw_err := raw_error_after_break(pool)
+	e, ok = errors.as<*Error>(raw_err)
+	t.assert(ok && e.code == "22012", "raw iterator must propagate error after break")
+	t.assert(pool.stats().idle_conns == 1, "raw error must release connection")
+	return verify_fallible_mapped_query(t, pool)
+}
+
+fn raw_error_after_break(pool *Pool) error {
+	rows := try pool.query_raw("SELECT FAIL_LATE")
+	try for range rows.all() {
+		break
+	}
+	return nil
+}
+
+fn verify_fallible_receivers(t *testing.T, pool *Pool, port i64) error {
+	tx := try pool.begin()
+	defer tx.rollback()
+	try for user := range tx.query<fallible_user>("SELECT user_id, name, bio FROM users") {
+		t.assert(user.id == 1, "transaction row")
+		break
+	}
+	try tx.commit()
+	conn := try connect({host: "127.0.0.1", port: port, user: "app", database: "mydb", ssl_mode: .disable})
+	defer conn.close()
+	try for user := range conn.query<fallible_user>("SELECT user_id, name, bio FROM users") {
+		t.assert(user.id == 1, "connection row")
+		break
+	}
+	stmt := try conn.prepare("SELECT user_id, name, bio FROM users")
+	defer stmt.close()
+	try for user := range stmt.query<fallible_user>() {
+		t.assert(user.id == 1, "prepared row")
+		break
+	}
+	return nil
+}
+
+fn test_fallible_typed_query_smoke(t *testing.T) void {
+	ms, port, err := start_mock_server(.trust, "", true)
+	t.assert(err == nil, "server setup")
+	defer ms.close()
+	err = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			return ms.serve_n(2)
+		})
+		pool := try open_pool({host: "127.0.0.1", port: port, user: "app", database: "mydb", ssl_mode: .disable, max_conns: 1})
+		defer pool.close()
+		try verify_fallible_mapped_query(t, pool)
+		try verify_fallible_mapped_error_cases(t, pool)
+		try verify_fallible_receivers(t, pool, port)
+		return nil
+	})
+	t.assert(err == nil, "fallible query smoke returned error")
+}

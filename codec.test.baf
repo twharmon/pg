@@ -137,7 +137,7 @@ fn test_parse_pg_timestamp(t *testing.T) void {
 	t.assert(tb.unix() == pg_epoch_unix_sec, "pg epoch mismatch")
 }
 
-fn test_scan_fields(t *testing.T) void {
+fn test_sequential_scan(t *testing.T) void {
 	cols := []ColumnDesc{
 		{name: "user_id", type_oid: oid_int8, format: format_text},
 		{name: "name", type_oid: oid_text, format: format_text},
@@ -157,22 +157,29 @@ fn test_scan_fields(t *testing.T) void {
 		{data: []u8("should-skip-private")},
 	}
 
-	// Manual scan_fields including nullable **str, JSON<T>, and custom Decoder.
-	var id i64
-	var name str
-	var bio *str
-	var active bool
-	var meta JSON<meta_doc>
-	var local custom_tag
-	var secret str
-	serr := scan_fields(cols, fields, []any{&id, &name, &bio, &active, &meta, &local, &secret})
-	t.assert(serr == nil, "scan_fields failed")
-	t.assert(id == 7 && name == "alice" && bio == nil && active && meta.value.level == 9 && local.value == "should-skip", "scan_fields values mismatch")
+	// Sequential scans include nullable pointers, JSON<T>, and custom Decoder.
+	rows := &Rows{cols: cols, cur_row: fields}
+	id, id_err := rows.scan<i64>()
+	name, name_err := rows.scan<str>()
+	bio, bio_err := rows.scan<*str>()
+	active, active_err := rows.scan<bool>()
+	meta, meta_err := rows.scan<JSON<meta_doc>>()
+	local, local_err := rows.scan<custom_tag>()
+	secret, secret_err := rows.scan<str>()
+	t.assert(id_err == nil && name_err == nil && bio_err == nil && active_err == nil && meta_err == nil && local_err == nil && secret_err == nil, "sequential scan failed")
+	t.assert(id == 7 && name == "alice" && bio == nil && active && meta.value.level == 9 && local.value == "should-skip" && secret == "should-skip-private", "sequential scan values mismatch")
+	_, past_end := rows.scan<str>()
+	t.assert(past_end != nil, "expected error scanning past the last column")
 
-	// Non-pointer NULL must error.
-	var bad_str str
-	nerr := assign_any(&bad_str, .null)
+	// A failed scan leaves the column cursor on the same column.
+	null_rows := &Rows{cols: []ColumnDesc{{name: "bio", type_oid: oid_text}}, cur_row: []data_field{{is_null: true}}}
+	_, nerr := null_rows.scan<str>()
 	t.assert(nerr != nil, "expected error scanning NULL into str")
+	nullable, retry_err := null_rows.scan<Nullable<str>>()
+	t.assert(retry_err == nil && nullable.is_null(), "scan should retry the same column after an error")
+	var no_row Rows
+	_, no_row_err := no_row.scan<str>()
+	t.assert(no_row_err != nil, "expected error scanning without a current row")
 }
 
 fn test_nullable_enum_and_value_methods(t *testing.T) void {
@@ -198,7 +205,7 @@ fn test_nullable_enum_and_value_methods(t *testing.T) void {
 	p_json, err := encode_param(nullable_json)
 	t.assert(err == nil && str(p_json.data) == "{\"role\":\"dev\",\"level\":2}", "Nullable<JSON> encode mismatch")
 
-	// Nullable decodes through scan_fields / Decoder interface.
+	// Nullable decodes through the sequential scanner and Decoder interface.
 	cols := []ColumnDesc{
 		{name: "user_id", type_oid: oid_int8, format: format_text},
 		{name: "name", type_oid: oid_text, format: format_text},
@@ -213,12 +220,13 @@ fn test_nullable_enum_and_value_methods(t *testing.T) void {
 		{data: []u8("29")},
 		{data: []u8("{\"role\":\"eng\",\"level\":5}")},
 	}
-	var scanned_id i64
-	var scanned_name str
-	var scanned_bio Nullable<str> = .value("old")
-	var scanned_age Nullable<i64>
-	var scanned_meta Nullable<JSON<meta_doc>>
-	t.assert(scan_fields(cols, fields, []any{&scanned_id, &scanned_name, &scanned_bio, &scanned_age, &scanned_meta}) == nil, "scan Nullable failed")
+	rows := &Rows{cols: cols, cur_row: fields}
+	scanned_id, id_err := rows.scan<i64>()
+	scanned_name, name_err := rows.scan<str>()
+	scanned_bio, bio_err := rows.scan<Nullable<str>>()
+	scanned_age, age_err := rows.scan<Nullable<i64>>()
+	scanned_meta, meta_err := rows.scan<Nullable<JSON<meta_doc>>>()
+	t.assert(id_err == nil && name_err == nil && bio_err == nil && age_err == nil && meta_err == nil, "scan Nullable failed")
 	t.assert(scanned_id == 3 && scanned_name == "carol", "scanned scalar values mismatch")
 	t.assert(scanned_bio.is_null() && scanned_age == Nullable<i64>.value(29), "scanned Nullable values mismatch")
 	m, mok := scanned_meta.get()

@@ -273,10 +273,10 @@ pub type ColumnDesc struct {
 	pub format    i16
 }
 
-// Querier is implemented by `*Conn`, `*Pool`, and `*Tx`.
+// Querier provides raw query execution and is implemented by `*Conn`, `*Pool`, and `*Tx`.
 pub type Querier interface {
 	exec(sql str, args ...any) (CommandTag, error)
-	query(sql str, args ...any) (*Rows, error)
+	query_raw(sql str, args ...any) (*Rows, error)
 }
 
 // Value represents a dynamic PostgreSQL column or parameter value.

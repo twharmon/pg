@@ -683,9 +683,9 @@ fn (c *Conn) drain_exec_track_parse() (CommandTag, bool, error) {
 	return tag, parsed_ok, first_err
 }
 
-// query runs a SQL query using the extended query protocol and returns streaming Rows.
+// query_raw runs a SQL query using the extended query protocol and returns streaming Rows.
 // Call `rows.close()` when finished to release the connection.
-pub fn (c *Conn) query(sql str, args ...any) (*Rows, error) {
+pub fn (c *Conn) query_raw(sql str, args ...any) (*Rows, error) {
 	try c.check_ready()
 	st := c.lookup_cached_stmt(sql)
 	if st != nil && st.has_cols {
@@ -1011,14 +1011,15 @@ fn (c *Conn) drain_to_ready_into(r *Rows) error {
 // Rows streams result rows from a PostgreSQL query.
 // Always call `close` when done to ensure the connection is returned to its pool.
 pub type Rows struct {
-	conn     *Conn
-	cols     []ColumnDesc
-	cur_row  []data_field
-	cmd_tag  CommandTag
-	last_err error
-	done     bool
-	released bool
-	pool     *Pool
+	conn       *Conn
+	cols       []ColumnDesc
+	cur_row    []data_field
+	scan_index i64
+	cmd_tag    CommandTag
+	last_err   error
+	done       bool
+	released   bool
+	pool       *Pool
 }
 
 // columns returns metadata for each column in the result set.
@@ -1070,6 +1071,9 @@ pub fn (r *Rows) next() bool {
 		switch kind {
 		case be_data_row:
 			fields, perr := parse_data_row_into(payload, r.conn.row_fields)
+			if perr == nil && len(fields) != len(r.cols) {
+				perr = protocol_error("data row column count does not match description")
+			}
 			if perr != nil {
 				r.conn.broken = true
 				r.last_err = perr
@@ -1078,6 +1082,7 @@ pub fn (r *Rows) next() bool {
 			}
 			r.conn.row_fields = fields
 			r.cur_row = fields
+			r.scan_index = 0
 			return true
 		case be_command_complete:
 			ctag, rerr := parse_command_tag_bytes(payload)
@@ -1118,14 +1123,20 @@ pub fn (r *Rows) next() bool {
 	return false
 }
 
-// scan decodes the current row's columns into destination pointers.
-// Supports built-in scalar pointers, `*Nullable<T>`, nullable `**T` pointers, `*time.Time`,
-// `*[]u8`, `*[16]u8`, `*Value`, and `Decoder` implementations.
-pub fn (r *Rows) scan(dst ...any) error {
+// scan decodes the next column of the current row into T and advances the column
+// cursor on success. next resets the cursor to the first column of each row.
+pub fn (r *Rows) scan<T>() (T, error) {
+	var value T
 	if r == nil || r.cur_row == nil {
-		return errors.new("pg: scan called without current row")
+		return value, errors.new("pg: scan called without current row")
 	}
-	return scan_fields(r.cols, r.cur_row, dst)
+	index := r.scan_index
+	if index >= len(r.cur_row) || index >= len(r.cols) {
+		return value, errors.new("pg: scan called past the last column")
+	}
+	try decode_typed_column(r.cols[index], r.cur_row[index], &value)
+	r.scan_index = index + 1
+	return value, nil
 }
 
 // values decodes the current row into a slice of dynamic `Value` items.
@@ -1141,65 +1152,56 @@ pub fn (r *Rows) values() ([]Value, error) {
 	return out, nil
 }
 
-// close drains any unread rows and releases the underlying connection.
+// close drains any unread rows, releases the underlying connection, and returns
+// the first error encountered while reading or draining the result.
 pub fn (r *Rows) close() error {
 	if r == nil {
 		return nil
 	}
-	var err error
 	if !r.done {
-		err = r.conn.drain_to_ready_into(r)
+		err := r.conn.drain_to_ready_into(r)
+		if r.last_err == nil {
+			r.last_err = err
+		}
 	}
 	r.finish()
-	return err
+	return r.last_err
 }
 
-fn (r *Rows) close_quiet() void {
-	if r == nil {
-		return
-	}
-	if err := r.close(); err != nil && r.last_err == nil {
+fn (r *Rows) close_with_error(err error) error {
+	if r.last_err == nil {
 		r.last_err = err
 	}
+	return r.close()
 }
 
-// all returns a push iterator over the remaining rows.
-// It closes the row cursor automatically when iteration ends, breaks, or returns early.
-// Check `rows.err()` after the loop for query or transport errors.
-pub fn (r *Rows) all() iter.Seq<*Rows> {
+// all returns a fallible push iterator over the remaining rows. Use `try for`
+// to propagate query and cleanup errors. It closes the cursor on early exit.
+pub fn (r *Rows) all() iter.TrySeq<*Rows> {
 	return yield => {
-		if r == nil {
-			return
-		}
-		defer r.close_quiet()
 		for r.next() {
 			if !yield(r) {
-				return
+				break
 			}
 		}
+		return r.close()
 	}
 }
 
-// all_values returns a push iterator decoding each remaining row into `[]Value`.
-// It closes the row cursor automatically and records any error in `rows.err()`.
-pub fn (r *Rows) all_values() iter.Seq<[]Value> {
+// all_values returns a fallible push iterator decoding each remaining row into
+// `[]Value`. It closes the cursor and propagates decoding and cleanup errors.
+pub fn (r *Rows) all_values() iter.TrySeq<[]Value> {
 	return yield => {
-		if r == nil {
-			return
-		}
-		defer r.close_quiet()
 		for r.next() {
 			vals, err := r.values()
 			if err != nil {
-				if r.last_err == nil {
-					r.last_err = err
-				}
-				return
+				return r.close_with_error(err)
 			}
 			if !yield(vals) {
-				return
+				break
 			}
 		}
+		return r.close()
 	}
 }
 
@@ -1342,8 +1344,8 @@ pub fn (s *Stmt) exec(args ...any) (CommandTag, error) {
 	return s.conn.drain_exec()
 }
 
-// query executes the prepared statement and returns streaming Rows.
-pub fn (s *Stmt) query(args ...any) (*Rows, error) {
+// query_raw executes the prepared statement and returns streaming Rows.
+pub fn (s *Stmt) query_raw(args ...any) (*Rows, error) {
 	if s == nil || s.closed {
 		return nil, err_closed()
 	}
@@ -1463,12 +1465,12 @@ pub fn (tx *Tx) exec(sql str, args ...any) (CommandTag, error) {
 	return tx.conn.exec(sql, ...args)
 }
 
-// query runs a SQL query within the transaction.
-pub fn (tx *Tx) query(sql str, args ...any) (*Rows, error) {
+// query_raw runs a SQL query within the transaction and returns streaming Rows.
+pub fn (tx *Tx) query_raw(sql str, args ...any) (*Rows, error) {
 	if tx == nil || tx.done {
 		return nil, errors.new("pg: transaction is closed")
 	}
-	return tx.conn.query(sql, ...args)
+	return tx.conn.query_raw(sql, ...args)
 }
 
 // commit commits the transaction and releases its connection back to the pool (if pooled).
