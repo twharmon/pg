@@ -56,4 +56,4 @@ All row-returning cases compute a commutative checksum across every decoded colu
 
 ## Compiler Note
 
-`github.com/twharmon/pg` uses generic enums (`pub type Option<T> enum`). `bench/run.sh` uses `$BAF_BIN` if set, otherwise `baf` on `PATH` if it can check the repo, otherwise `../baf/build/compiler/baf` with matching `BAF_STD_DIR` and `BAF_RUNTIME_LIB`.
+`github.com/twharmon/pg` uses generic enums (`pub type Nullable<T> enum`). `bench/run.sh` uses `$BAF_BIN` if set, otherwise `baf` on `PATH` if it can check the repo, otherwise `../baf/build/compiler/baf` with matching `BAF_STD_DIR` and `BAF_RUNTIME_LIB`.

@@ -1119,7 +1119,7 @@ pub fn (r *Rows) next() bool {
 }
 
 // scan decodes the current row's columns into destination pointers.
-// Supports built-in scalar pointers, nullable `**T` pointers, `*time.Time`,
+// Supports built-in scalar pointers, `*Nullable<T>`, nullable `**T` pointers, `*time.Time`,
 // `*[]u8`, `*[16]u8`, `*Value`, and `Decoder` implementations.
 pub fn (r *Rows) scan(dst ...any) error {
 	if r == nil || r.cur_row == nil {

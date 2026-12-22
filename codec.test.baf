@@ -175,28 +175,30 @@ fn test_scan_fields(t *testing.T) void {
 	t.assert(nerr != nil, "expected error scanning NULL into str")
 }
 
-fn test_option_enum_and_value_methods(t *testing.T) void {
-	var none_i Option<i64> = .none
-	var some_i Option<i64> = .some(42)
-	t.assert(none_i.is_none() && !none_i.is_some(), "none predicates mismatch")
-	t.assert(some_i.is_some() && !some_i.is_none(), "some predicates mismatch")
-	t.assert(none_i.unwrap_or(9) == 9, "unwrap_or on none mismatch")
-	t.assert(some_i.unwrap_or(9) == 42, "unwrap_or on some mismatch")
-	t.assert(some_i == Option<i64>.some(42) && none_i != some_i, "Option payload equality mismatch")
-	v, ok := some_i.get()
-	t.assert(ok && v == 42, "Option.get mismatch")
+fn test_nullable_enum_and_value_methods(t *testing.T) void {
+	var null_i Nullable<i64>
+	var value_i Nullable<i64> = .value(42)
+	t.assert(null_i.is_null() && null_i == Nullable<i64>.null, "default value should be NULL")
+	t.assert(!value_i.is_null() && !Nullable<i64>.value(0).is_null(), "non-NULL values must include zero")
+	t.assert(null_i.unwrap_or(9) == 9, "unwrap_or on null mismatch")
+	t.assert(value_i.unwrap_or(9) == 42, "unwrap_or on value mismatch")
+	t.assert(value_i == Nullable<i64>.value(42) && null_i != value_i, "Nullable payload equality mismatch")
+	zero, has_value := null_i.get()
+	t.assert(!has_value && zero == 0, "Nullable.get on null mismatch")
+	v, ok := value_i.get()
+	t.assert(ok && v == 42, "Nullable.get on value mismatch")
 
-	// Option encodes through Encoder interface.
-	p_none, err := encode_param(none_i)
-	t.assert(err == nil && p_none.is_null, "Option.none should encode as NULL")
-	p_some, err := encode_param(some_i)
-	t.assert(err == nil && !p_some.is_null && str(p_some.data) == "42" && p_some.oid == oid_int8, "Option.some(i64) encode mismatch")
+	// Nullable encodes through Encoder interface.
+	p_null, err := encode_param(null_i)
+	t.assert(err == nil && p_null.is_null, "Nullable.null should encode as NULL")
+	p_value, err := encode_param(value_i)
+	t.assert(err == nil && !p_value.is_null && str(p_value.data) == "42" && p_value.oid == oid_int8, "Nullable.value(i64) encode mismatch")
 
-	var opt_json Option<JSON<meta_doc>> = .some({value: {role: "dev", level: 2}})
-	p_json, err := encode_param(opt_json)
-	t.assert(err == nil && str(p_json.data) == "{\"role\":\"dev\",\"level\":2}", "Option<JSON> encode mismatch")
+	var nullable_json Nullable<JSON<meta_doc>> = .value({value: {role: "dev", level: 2}})
+	p_json, err := encode_param(nullable_json)
+	t.assert(err == nil && str(p_json.data) == "{\"role\":\"dev\",\"level\":2}", "Nullable<JSON> encode mismatch")
 
-	// Option decodes through scan_fields / Decoder interface.
+	// Nullable decodes through scan_fields / Decoder interface.
 	cols := []ColumnDesc{
 		{name: "user_id", type_oid: oid_int8, format: format_text},
 		{name: "name", type_oid: oid_text, format: format_text},
@@ -213,14 +215,14 @@ fn test_option_enum_and_value_methods(t *testing.T) void {
 	}
 	var scanned_id i64
 	var scanned_name str
-	var scanned_bio Option<str> = .some("old")
-	var scanned_age Option<i64>
-	var scanned_meta Option<JSON<meta_doc>>
-	t.assert(scan_fields(cols, fields, []any{&scanned_id, &scanned_name, &scanned_bio, &scanned_age, &scanned_meta}) == nil, "scan Option failed")
+	var scanned_bio Nullable<str> = .value("old")
+	var scanned_age Nullable<i64>
+	var scanned_meta Nullable<JSON<meta_doc>>
+	t.assert(scan_fields(cols, fields, []any{&scanned_id, &scanned_name, &scanned_bio, &scanned_age, &scanned_meta}) == nil, "scan Nullable failed")
 	t.assert(scanned_id == 3 && scanned_name == "carol", "scanned scalar values mismatch")
-	t.assert(scanned_bio.is_none() && scanned_age == Option<i64>.some(29), "scanned Option values mismatch")
+	t.assert(scanned_bio.is_null() && scanned_age == Nullable<i64>.value(29), "scanned Nullable values mismatch")
 	m, mok := scanned_meta.get()
-	t.assert(mok && m.value.role == "eng" && m.value.level == 5, "expected scanned meta some")
+	t.assert(mok && m.value.role == "eng" && m.value.level == 5, "expected scanned meta value")
 
 	// Value accessor methods.
 	t.assert(Value.null.is_null(), "Value.null.is_null mismatch")

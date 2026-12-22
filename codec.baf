@@ -60,7 +60,7 @@ fn encode_value(v Value) (encoded_param, error) {
 	return encoded_param{}, errors.new("pg: unsupported parameter value")
 }
 
-// Converts a typed value to a dynamic `Value` for `Option<T>.encode_pg`.
+// Converts a typed value to a dynamic `Value` for `Nullable<T>.encode_pg`.
 fn to_value<T>(v T) (Value, error) {
 	comptime if implements<T, Encoder>() {
 		return v.encode_pg()
@@ -95,7 +95,7 @@ fn to_value<T>(v T) (Value, error) {
 		}
 		return to_value<elem_of<T>>(*v)
 	} else {
-		return .null, errors.new("pg: unsupported parameter type in Option")
+		return .null, errors.new("pg: unsupported parameter type in Nullable")
 	}
 }
 
@@ -712,7 +712,7 @@ fn check_u_range(n u64, max u64, name str) error {
 	return nil
 }
 
-// Monomorphized value decoder used by `Option<T>.decode_pg` and `assign_nullable<T>`.
+// Monomorphized value decoder used by `Nullable<T>.decode_pg` and `assign_nullable<T>`.
 fn assign_value<T>(dst *T, val Value) error {
 	comptime if implements<*T, Decoder>() {
 		return dst.decode_pg(val)
@@ -1238,25 +1238,25 @@ fn scan_field_fast(col ColumnDesc, field data_field, dst any) (bool, error) {
 			return true, nil
 		}
 		return false, nil
-	case *Option<str>:
+	case *Nullable<str>:
 		if p == nil {
 			return true, errors.new("pg: scan destination pointer is nil")
 		}
 		if field.is_null {
-			*p = .none
+			*p = .null
 			return true, nil
 		}
 		if is_text_like_oid(col.type_oid) {
-			*p = .some(str(field.data))
+			*p = .value(str(field.data))
 			return true, nil
 		}
 		return false, nil
-	case *Option<i64>:
+	case *Nullable<i64>:
 		if p == nil {
 			return true, errors.new("pg: scan destination pointer is nil")
 		}
 		if field.is_null {
-			*p = .none
+			*p = .null
 			return true, nil
 		}
 		n, ok, err := decode_int_direct(col, field.data)
@@ -1266,14 +1266,14 @@ fn scan_field_fast(col ColumnDesc, field data_field, dst any) (bool, error) {
 		if err != nil {
 			return true, err
 		}
-		*p = .some(n)
+		*p = .value(n)
 		return true, nil
-	case *Option<f64>:
+	case *Nullable<f64>:
 		if p == nil {
 			return true, errors.new("pg: scan destination pointer is nil")
 		}
 		if field.is_null {
-			*p = .none
+			*p = .null
 			return true, nil
 		}
 		f, ok, err := decode_f64_direct(col, field.data)
@@ -1283,14 +1283,14 @@ fn scan_field_fast(col ColumnDesc, field data_field, dst any) (bool, error) {
 		if err != nil {
 			return true, err
 		}
-		*p = .some(f)
+		*p = .value(f)
 		return true, nil
-	case *Option<bool>:
+	case *Nullable<bool>:
 		if p == nil {
 			return true, errors.new("pg: scan destination pointer is nil")
 		}
 		if field.is_null {
-			*p = .none
+			*p = .null
 			return true, nil
 		}
 		b, ok, err := decode_bool_direct(col, field.data)
@@ -1300,7 +1300,7 @@ fn scan_field_fast(col ColumnDesc, field data_field, dst any) (bool, error) {
 		if err != nil {
 			return true, err
 		}
-		*p = .some(b)
+		*p = .value(b)
 		return true, nil
 	default:
 		return false, nil

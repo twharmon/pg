@@ -382,68 +382,63 @@ pub fn (v Value) as_uuid() ([16]u8, bool) {
 	}
 }
 
-// Option represents a nullable PostgreSQL column or parameter value without
+// Nullable represents a nullable PostgreSQL column or parameter value without
 // heap-allocating scalars. It implements both `Encoder` and `Decoder`.
-pub type Option<T> enum {
-	none
-	some(T)
+pub type Nullable<T> enum {
+	null
+	value(T)
 }
 
-// is_none reports whether o holds no value (SQL NULL).
-pub fn (o Option<T>) is_none() bool {
-	switch o {
-	case .none:
+// is_null reports whether n represents SQL NULL.
+pub fn (n Nullable<T>) is_null() bool {
+	switch n {
+	case .null:
 		return true
-	case .some:
+	case .value:
 		return false
 	}
 }
 
-// is_some reports whether o holds a non-NULL value.
-pub fn (o Option<T>) is_some() bool {
-	return !o.is_none()
-}
-
 // get returns the contained value and true, or the zero value and false.
-pub fn (o Option<T>) get() (T, bool) {
-	switch o {
-	case .none:
+pub fn (n Nullable<T>) get() (T, bool) {
+	switch n {
+	case .null:
 		var zero T
 		return zero, false
-	case .some(v):
+	case .value(v):
 		return v, true
 	}
 }
 
-// unwrap_or returns the contained value, or fallback when o is `.none`.
-pub fn (o Option<T>) unwrap_or(fallback T) T {
-	switch o {
-	case .none:
+// unwrap_or returns the contained value, or fallback when n is `.null`.
+pub fn (n Nullable<T>) unwrap_or(fallback T) T {
+	switch n {
+	case .null:
 		return fallback
-	case .some(v):
+	case .value(v):
 		return v
 	}
 }
 
-// encode_pg encodes `.none` as SQL NULL and `.some(v)` via `to_value`.
-pub fn (o Option<T>) encode_pg() (Value, error) {
-	switch o {
-	case .none:
+// encode_pg encodes `.null` as SQL NULL and `.value(v)` via `to_value`.
+pub fn (n Nullable<T>) encode_pg() (Value, error) {
+	switch n {
+	case .null:
 		return .null, nil
-	case .some(v):
+	case .value(v):
 		return to_value<T>(v)
 	}
 }
 
-// decode_pg decodes SQL NULL into `.none` and any other value into `.some(T)`.
-pub fn (o *Option<T>) decode_pg(val Value) error {
+// decode_pg decodes SQL NULL into `.null` and any other value into `.value(T)`.
+pub fn (n *Nullable<T>) decode_pg(val Value) error {
 	if val.is_null() {
-		*o = .none
+		*n = .null
 		return nil
 	}
 	var inner T
 	try assign_value(&inner, val)
-	*o = .some(inner)
+	*n = .value(inner)
 	return nil
 }
 

@@ -74,11 +74,11 @@ fn scan_rows_checksum(rows *pg.Rows) (u64, i64, error) {
 	for rows.next() {
 		var id i64
 		var name str
-		var bio pg.Option<str>
+		var bio pg.Nullable<str>
 		var score f64
 		var active bool
 		try rows.scan(&id, &name, &bio, &score, &active)
-		has_bio := bio.is_some()
+		has_bio := !bio.is_null()
 		bio_str := bio.unwrap_or("")
 		sum = (sum + mix_row(id, name, has_bio, bio_str, score, active)) & mask
 		count++

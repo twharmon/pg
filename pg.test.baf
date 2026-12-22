@@ -708,24 +708,24 @@ fn test_connect_scram_and_queries(t *testing.T) void {
 		tag, eerr := conn.exec("INSERT INTO users (name) VALUES ($1)", "alice")
 		t.assert(eerr == nil && tag.command == "INSERT" && tag.rows_affected == 1, "exec tag mismatch")
 
-		// Query multiple rows with scan() and nullable Option<str>.
+		// Query multiple rows with scan() and Nullable<str>.
 		qrows, qerr := conn.query("SELECT user_id, name, bio FROM users")
 		t.assert(qerr == nil, "query users failed")
 		var u_ids []i64
 		var u_names []str
-		var u_bios []Option<str>
+		var u_bios []Nullable<str>
 		for qrows.next() {
 			var uid i64
 			var uname str
-			var ubio Option<str>
+			var ubio Nullable<str>
 			t.assert(qrows.scan(&uid, &uname, &ubio) == nil, "scan user failed")
 			u_ids = append(u_ids, uid)
 			u_names = append(u_names, uname)
 			u_bios = append(u_bios, ubio)
 		}
 		t.assert(qrows.err() == nil && len(u_ids) == 2, "expected 2 users")
-		t.assert(u_ids[0] == 1 && u_names[0] == "alice" && u_bios[0] == Option<str>.some("hi"), "user 0 mismatch")
-		t.assert(u_ids[1] == 2 && u_names[1] == "bob" && u_bios[1].is_none(), "user 1 mismatch")
+		t.assert(u_ids[0] == 1 && u_names[0] == "alice" && u_bios[0] == Nullable<str>.value("hi"), "user 0 mismatch")
+		t.assert(u_ids[1] == 2 && u_names[1] == "bob" && u_bios[1].is_null(), "user 1 mismatch")
 		_ = qrows.close()
 
 		// Scalar query via scan().
@@ -790,8 +790,8 @@ fn test_connect_scram_and_queries(t *testing.T) void {
 				t.assert(srows.next(), "expected row from stmt.query")
 				var sid i64
 				var sname str
-				var sbio Option<str>
-				t.assert(srows.scan(&sid, &sname, &sbio) == nil && sid == 1 && sname == "alice" && sbio == Option<str>.some("hi"), "stmt scan mismatch")
+				var sbio Nullable<str>
+				t.assert(srows.scan(&sid, &sname, &sbio) == nil && sid == 1 && sname == "alice" && sbio == Nullable<str>.value("hi"), "stmt scan mismatch")
 				_ = srows.close()
 			}
 			_ = stmt.close()
@@ -983,7 +983,7 @@ fn test_task_timeout_sends_cancel(t *testing.T) void {
 }
 
 fn make_test_tls_cert() (*tls.Config, *x509.CertPool, []u8, error) {
-	ec_key := try ecdsa.generate_key(.p256)
+	ec_key := ecdsa.generate_key(.p256)
 	priv := try x509.new_ecdsa_private_key(ec_key)
 	pub_info := try priv.public_key()
 	now := time.now()
@@ -1146,9 +1146,9 @@ fn check_push_iterators(t *testing.T, pool *Pool) error {
 	for row := range rows1.all() {
 		var id i64
 		var name str
-		var bio Option<str>
+		var bio Nullable<str>
 		t.assert(row.scan(&id, &name, &bio) == nil, "scan in all() failed")
-		t.assert(id == 1 && name == "alice" && bio == Option<str>.some("hi"), "row 1 mismatch")
+		t.assert(id == 1 && name == "alice" && bio == Nullable<str>.value("hi"), "row 1 mismatch")
 		seen++
 		break
 	}

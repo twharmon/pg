@@ -81,7 +81,7 @@ fn escape_sasl_username(user str) str {
 
 fn generate_scram_nonce() (str, error) {
 	raw := make([]u8, scram_nonce_bytes)
-	try rand.fill(raw)
+	rand.fill(raw)
 	return base64.standard.encode_to_string(raw), nil
 }
 
