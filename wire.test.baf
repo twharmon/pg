@@ -1,0 +1,121 @@
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+)
+
+fn test_command_tag_parsing(t *testing.T) void {
+	insert := parse_command_tag("INSERT 0 5")
+	t.assert(insert.command == "INSERT", "expected INSERT command")
+	t.assert(insert.rows_affected == 5, "expected 5 rows affected")
+
+	upd := parse_command_tag("UPDATE 12")
+	t.assert(upd.command == "UPDATE" && upd.rows_affected == 12, "UPDATE tag mismatch")
+
+	del := parse_command_tag("DELETE 0")
+	t.assert(del.command == "DELETE" && del.rows_affected == 0, "DELETE tag mismatch")
+
+	sel := parse_command_tag("SELECT 3")
+	t.assert(sel.command == "SELECT" && sel.rows_affected == 3, "SELECT tag mismatch")
+
+	ddl := parse_command_tag("CREATE TABLE")
+	t.assert(ddl.command == "CREATE TABLE" && ddl.rows_affected == 0, "CREATE TABLE tag mismatch")
+
+	cpy := parse_command_tag("COPY 42")
+	t.assert(cpy.command == "COPY" && cpy.rows_affected == 42, "COPY tag mismatch")
+
+	empty := parse_command_tag("")
+	t.assert(empty.command == "" && empty.rows_affected == 0, "empty tag mismatch")
+}
+
+fn test_error_fields_parsing(t *testing.T) void {
+	var b msg_buf
+	b.write_u8('S')
+	_ = b.write_cstring("ERROR")
+	b.write_u8('V')
+	_ = b.write_cstring("ERROR")
+	b.write_u8('C')
+	_ = b.write_cstring("23505")
+	b.write_u8('M')
+	_ = b.write_cstring("duplicate key value violates unique constraint")
+	b.write_u8('D')
+	_ = b.write_cstring("Key (email)=(a@b.com) already exists.")
+	b.write_u8('n')
+	_ = b.write_cstring("users_email_key")
+	b.write_u8('t')
+	_ = b.write_cstring("users")
+	b.write_u8('s')
+	_ = b.write_cstring("public")
+	b.write_u8('x') // unknown future field
+	_ = b.write_cstring("ignored")
+	b.write_u8(0)
+
+	e := parse_error_fields(b.data)
+	t.assert(e.severity == "ERROR", "severity mismatch")
+	t.assert(e.code == "23505", "code mismatch")
+	t.assert(e.constraint == "users_email_key", "constraint mismatch")
+	t.assert(e.table == "users", "table mismatch")
+	t.assert(e.schema == "public", "schema mismatch")
+	t.assert(e.error() == "pg: ERROR: duplicate key value violates unique constraint (SQLSTATE 23505)", "formatted error mismatch: " + e.error())
+}
+
+fn test_row_description_and_data_row(t *testing.T) void {
+	var desc msg_buf
+	desc.write_i16(2)
+	_ = desc.write_cstring("id")
+	desc.write_u32(100)
+	desc.write_i16(1)
+	desc.write_u32(oid_int8)
+	desc.write_i16(8)
+	desc.write_i32(-1)
+	desc.write_i16(0)
+	_ = desc.write_cstring("bio")
+	desc.write_u32(100)
+	desc.write_i16(2)
+	desc.write_u32(oid_text)
+	desc.write_i16(-1)
+	desc.write_i32(-1)
+	desc.write_i16(0)
+
+	cols, err := parse_row_description(desc.data)
+	t.assert(err == nil, "parse_row_description failed")
+	t.assert(len(cols) == 2, "expected 2 cols")
+	t.assert(cols[0].name == "id" && cols[0].type_oid == oid_int8, "col 0 mismatch")
+	t.assert(cols[1].name == "bio" && cols[1].type_oid == oid_text, "col 1 mismatch")
+
+	var row msg_buf
+	row.write_i16(3)
+	row.write_i32(2)
+	row.write_string("42")
+	row.write_i32(0) // empty non-NULL string
+	row.write_i32(-1) // SQL NULL
+
+	fields, rerr := parse_data_row(row.data)
+	t.assert(rerr == nil, "parse_data_row failed")
+	t.assert(len(fields) == 3, "expected 3 fields")
+	t.assert(!fields[0].is_null && str(fields[0].data) == "42", "field 0 mismatch")
+	t.assert(!fields[1].is_null && len(fields[1].data) == 0, "field 1 should be empty non-NULL")
+	t.assert(fields[2].is_null, "field 2 should be NULL")
+}
+
+fn test_cstring_rejects_nul(t *testing.T) void {
+	var b msg_buf
+	err := b.write_cstring("abc\0def")
+	t.assert(err != nil, "expected error for embedded NUL byte")
+}
+
+fn test_wire_reader_limits(t *testing.T) void {
+	var bad_short []u8
+	bad_short = append(bad_short, 'Z')
+	bad_short = binary.big_endian().append_u32(bad_short, 3)
+	wr := new_wire_reader(bytes.new_buffer(bad_short), 1024)
+	_, _, err := wr.read_message()
+	t.assert(err != nil, "expected error for message length < 4")
+
+	var too_big []u8
+	too_big = append(too_big, 'D')
+	too_big = binary.big_endian().append_u32(too_big, 2000)
+	wr2 := new_wire_reader(bytes.new_buffer(too_big), 1024)
+	_, _, err2 := wr2.read_message()
+	t.assert(err2 != nil, "expected error for message exceeding max_message_bytes")
+}

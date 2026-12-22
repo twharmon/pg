@@ -1,0 +1,1104 @@
+// Single PostgreSQL connection, TLS/auth handshake, queries, statements, and transactions.
+
+import (
+	"crypto/subtle"
+	"crypto/x509"
+	"errors"
+	"iter"
+	"net"
+	"net/tls"
+	"strconv"
+	"strings"
+	"task"
+	"time"
+)
+
+const default_port i64 = 5432
+const default_connect_timeout_ns i64 = 10 * time.second
+
+const tx_status_idle u8 = 'I'
+const tx_status_in_tx u8 = 'T'
+const tx_status_failed u8 = 'E'
+
+// Conn represents a single PostgreSQL TCP (or TLS) connection.
+// A Conn is not safe for concurrent use by multiple tasks; use `*Pool` instead.
+pub type Conn struct {
+	net_conn      net.Conn
+	tls_state     *tls.ConnectionState
+	reader        wire_reader
+	wbuf          msg_buf
+	server_params map[str]str
+	pid           i32
+	secret_key    i32
+	tx_status     u8
+	host          str
+	port          i64
+	created_ns    i64
+	last_used_ns  i64
+	next_stmt_id  i64
+	busy          bool
+	closed        bool
+	broken        bool
+	on_notice     fn(Notice) void
+}
+
+fn format_dial_addr(host str, port i64) str {
+	if strings.contains(host, ":") && !strings.has_prefix(host, "[") {
+		return "[" + host + "]:" + strconv.itoa(port)
+	}
+	return host + ":" + strconv.itoa(port)
+}
+
+fn normalize_config(cfg Config) Config {
+	out := cfg
+	if out.host == "" {
+		out.host = "localhost"
+	}
+	if out.port == 0 {
+		out.port = default_port
+	}
+	if out.database == "" {
+		out.database = out.user
+	}
+	return out
+}
+
+// connect opens a TCP connection to PostgreSQL, negotiates TLS and authentication
+// per `cfg`, and completes the startup handshake. Deadlines and cancellation flow
+// through `std/task` scopes in addition to `cfg.connect_timeout`.
+pub fn connect(cfg Config) (*Conn, error) {
+	c := normalize_config(cfg)
+	timeout_ns := c.connect_timeout.ns
+	if timeout_ns == 0 {
+		timeout_ns = default_connect_timeout_ns
+	}
+	if timeout_ns > 0 {
+		var conn *Conn
+		err := task.with_timeout(time.nanoseconds(timeout_ns), (s task.Scope) error => {
+			conn = try connect_once(c)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
+	}
+	return connect_once(c)
+}
+
+fn connect_once(cfg Config) (*Conn, error) {
+	if cfg.ssl_mode == .allow {
+		conn, err := dial_and_startup(cfg, false)
+		if err == nil {
+			return conn, nil
+		}
+		if errors.is(err, task.err_canceled()) || errors.is(err, task.err_deadline_exceeded()) {
+			return nil, err
+		}
+		return dial_and_startup(cfg, true)
+	}
+	try_ssl := cfg.ssl_mode.attempts_ssl()
+	return dial_and_startup(cfg, try_ssl)
+}
+
+fn dial_and_startup(cfg Config, attempt_ssl bool) (*Conn, error) {
+	addr := format_dial_addr(cfg.host, cfg.port)
+	raw := try net.dial("tcp", addr)
+
+	var transport net.Conn = raw
+	var tls_state *tls.ConnectionState
+	reader := new_wire_reader(raw, cfg.max_message_bytes)
+
+	if attempt_ssl {
+		ssl_req := build_ssl_request()
+		if err := write_all(raw, ssl_req); err != nil {
+			_ = raw.close()
+			return nil, err
+		}
+		resp, err := reader.read_byte()
+		if err != nil {
+			_ = raw.close()
+			return nil, err
+		}
+		if resp == 'S' {
+			upgraded, state, tls_err := upgrade_tls(raw, cfg.host, cfg.ssl_mode, cfg.tls_config)
+			if tls_err != nil {
+				_ = raw.close()
+				return nil, tls_err
+			}
+			transport = upgraded
+			tls_state = state
+			reader = new_wire_reader(upgraded, cfg.max_message_bytes)
+		} else if resp == 'N' {
+			if cfg.ssl_mode != .prefer {
+				_ = raw.close()
+				return nil, errors.new("pg: server does not support SSL")
+			}
+		} else {
+			_ = raw.close()
+			return nil, protocol_error("unexpected response to SSLRequest")
+		}
+	}
+
+	now := time.monotonic_now()
+	conn := &Conn{
+		net_conn: transport,
+		tls_state: tls_state,
+		reader: reader,
+		server_params: make(map[str]str),
+		tx_status: tx_status_idle,
+		host: cfg.host,
+		port: cfg.port,
+		created_ns: now,
+		last_used_ns: now,
+		on_notice: cfg.on_notice,
+	}
+
+	if err := conn.startup(cfg); err != nil {
+		conn.closed = true
+		_ = transport.close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+fn upgrade_tls(raw net.Conn, host str, mode SSLMode, base *tls.Config) (net.Conn, *tls.ConnectionState, error) {
+	if mode == .disable {
+		return raw, nil, nil
+	}
+	var tcfg tls.Config
+	if base != nil {
+		tcfg = *base
+	}
+	tcfg.insecure_skip_verify = !mode.verifies_hostname()
+	if tcfg.server_name == "" {
+		tcfg.server_name = host
+	}
+	if mode.verifies_chain() && !mode.verifies_hostname() {
+		// `net/tls` couples chain and hostname checks when insecure_skip_verify is false.
+		// Verify the chain explicitly below with an empty dns_name.
+		roots := tcfg.root_cas
+		tls_conn := tls.client(raw, &tcfg)
+		try tls_conn.handshake()
+		state := tls_conn.connection_state()
+		if err := verify_ca_only(&state, roots); err != nil {
+			_ = tls_conn.close()
+			return nil, nil, err
+		}
+		return tls_conn, &state, nil
+	}
+
+	tls_conn := tls.client(raw, &tcfg)
+	try tls_conn.handshake()
+	state := tls_conn.connection_state()
+	return tls_conn, &state, nil
+}
+
+fn verify_ca_only(state *tls.ConnectionState, configured_roots *x509.CertPool) error {
+	if len(state.peer_certificates) == 0 {
+		return errors.new("pg: server sent no TLS certificates")
+	}
+	roots := configured_roots
+	if roots == nil {
+		roots = try x509.system_cert_pool()
+	}
+	intermediates := x509.new_cert_pool()
+	for i := 1; i < len(state.peer_certificates); i++ {
+		try intermediates.add_cert(state.peer_certificates[i])
+	}
+	_, err := state.peer_certificates[0].verify(&x509.VerifyOptions{
+		roots: roots,
+		intermediates: intermediates,
+	})
+	return err
+}
+
+fn (c *Conn) startup(cfg Config) error {
+	params := make(map[str]str)
+	params["user"] = cfg.user
+	if cfg.database != "" {
+		params["database"] = cfg.database
+	}
+	params["client_encoding"] = "UTF8"
+	if cfg.application_name != "" {
+		params["application_name"] = cfg.application_name
+	}
+	for k, v := range cfg.params {
+		params[k] = v
+	}
+
+	msg := try build_startup_message(params)
+	try write_all(c.net_conn, msg)
+
+	var scram *scram_client
+	scram_done := false
+
+	for {
+		kind, payload := try c.reader.read_message()
+		switch kind {
+		case be_auth:
+			cur := cursor{data: payload}
+			code := try cur.read_i32()
+			switch code {
+			case auth_ok:
+			// Continue until ReadyForQuery ('Z').
+			case auth_cleartext:
+				pw_msg := try build_password_message(cfg.password)
+				err := write_all(c.net_conn, pw_msg)
+				subtle.clear(pw_msg)
+				if err != nil {
+					return err
+				}
+			case auth_md5:
+				return errors.new("pg: MD5 authentication is not supported; configure scram-sha-256 on the server")
+			case auth_sasl:
+				has_scram := false
+				has_plus := false
+				for cur.remaining() > 0 {
+					mech := try cur.read_cstring()
+					if mech == "" {
+						break
+					}
+					if mech == mech_scram_sha256 {
+						has_scram = true
+					} else if mech == mech_scram_sha256_plus {
+						has_plus = true
+					}
+				}
+				var cb_data []u8
+				use_plus := false
+				if c.tls_state != nil && has_plus && len(c.tls_state.peer_certificates) > 0 {
+					cb, ok := tls_server_end_point(c.tls_state.peer_certificates[0])
+					if ok {
+						cb_data = cb
+						use_plus = true
+					}
+				}
+				if !use_plus && !has_scram {
+					return errors.new("pg: server does not offer SCRAM-SHA-256 authentication")
+				}
+				scram = try new_scram_client(cfg.user, cfg.password, use_plus, cb_data, c.tls_state != nil, has_plus)
+				init_msg := try build_sasl_initial_response(scram.mechanism, scram.client_first_message())
+				try write_all(c.net_conn, init_msg)
+			case auth_sasl_continue:
+				if scram == nil {
+					return protocol_error("unexpected SASLContinue")
+				}
+				final_msg := try scram.client_final_message(payload[cur.pos:])
+				sasl_msg := build_sasl_response(final_msg)
+				err := write_all(c.net_conn, sasl_msg)
+				subtle.clear(final_msg)
+				subtle.clear(sasl_msg)
+				if err != nil {
+					return err
+				}
+			case auth_sasl_final:
+				if scram == nil {
+					return protocol_error("unexpected SASLFinal")
+				}
+				try scram.verify_server_final(payload[cur.pos:])
+				scram_done = true
+			default:
+				return errors.new("pg: unsupported authentication method " + strconv.format_i64(i64(code), 10))
+			}
+		case be_param_status:
+			k, v := try parse_param_status(payload)
+			c.server_params[k] = v
+		case be_backend_key:
+			pid, key := try parse_backend_key(payload)
+			c.pid = pid
+			c.secret_key = key
+		case be_notice:
+			if c.on_notice != nil {
+				c.on_notice(notice_from_error(parse_error_fields(payload)))
+			}
+		case be_error:
+			return parse_error_fields(payload)
+		case be_ready:
+			if scram != nil && !scram_done {
+				return protocol_error("server skipped SCRAM final verification")
+			}
+			if len(payload) < 1 {
+				return protocol_error("truncated ReadyForQuery")
+			}
+			c.tx_status = payload[0]
+			return nil
+		default:
+			return protocol_error("unexpected message during startup")
+		}
+	}
+	return nil
+}
+
+// server_parameter returns a runtime parameter reported by PostgreSQL
+// (such as "server_version" or "TimeZone").
+pub fn (c *Conn) server_parameter(name str) (str, bool) {
+	v, ok := c.server_params[name]
+	return v, ok
+}
+
+// is_closed reports whether the connection has been closed or broken.
+pub fn (c *Conn) is_closed() bool {
+	return c.closed || c.broken
+}
+
+// close sends a Terminate message (best-effort) and closes the underlying socket.
+pub fn (c *Conn) close() error {
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	if !c.broken {
+		c.wbuf.reset()
+		append_terminate_msg(&c.wbuf)
+		_ = write_all(c.net_conn, c.wbuf.data)
+	}
+	return c.net_conn.close()
+}
+
+// Sends an out-of-band CancelRequest on a short-lived connection (best-effort).
+fn (c *Conn) send_cancel() void {
+	if c.pid == 0 {
+		return
+	}
+	_ = task.shield(time.seconds(2), (s task.Scope) error => {
+		raw := try net.dial("tcp", format_dial_addr(c.host, c.port))
+		defer raw.close()
+		_ = write_all(raw, build_cancel_request(c.pid, c.secret_key))
+		return nil
+	})
+}
+
+fn (c *Conn) check_ready() error {
+	if c.closed || c.broken {
+		return err_closed()
+	}
+	if c.busy {
+		return errors.new("pg: connection is busy with an active result set")
+	}
+	return nil
+}
+
+fn (c *Conn) read_msg() (u8, []u8, error) {
+	kind, payload, err := c.reader.read_message()
+	if err != nil {
+		c.broken = true
+		if errors.is(err, task.err_canceled()) || errors.is(err, task.err_deadline_exceeded()) {
+			c.send_cancel()
+		}
+		return 0, nil, err
+	}
+	return kind, payload, nil
+}
+
+fn (c *Conn) write_msg(data []u8) error {
+	err := write_all(c.net_conn, data)
+	if err != nil {
+		c.broken = true
+		if errors.is(err, task.err_canceled()) || errors.is(err, task.err_deadline_exceeded()) {
+			c.send_cancel()
+		}
+		return err
+	}
+	return nil
+}
+
+// ping verifies that the connection is alive and ready for queries.
+pub fn (c *Conn) ping() error {
+	_, err := c.exec("SELECT 1")
+	return err
+}
+
+// exec runs a SQL statement using the extended query protocol and returns its CommandTag.
+pub fn (c *Conn) exec(sql str, args ...any) (CommandTag, error) {
+	try c.check_ready()
+	params, oids := try encode_params(args)
+
+	c.wbuf.reset()
+	try append_parse_msg(&c.wbuf, "", sql, oids)
+	try append_bind_msg(&c.wbuf, "", "", params, nil)
+	try append_execute_msg(&c.wbuf, "", 0)
+	append_sync_msg(&c.wbuf)
+
+	c.busy = true
+	if err := c.write_msg(c.wbuf.data); err != nil {
+		c.busy = false
+		return CommandTag{}, err
+	}
+	return c.drain_exec()
+}
+
+fn (c *Conn) drain_exec() (CommandTag, error) {
+	defer c.clear_busy()
+	var tag CommandTag
+	var first_err error
+	for {
+		kind, payload, err := c.read_msg()
+		if err != nil {
+			return tag, err
+		}
+		switch kind {
+		case be_parse_complete, be_bind_complete, be_close_complete, be_no_data, be_empty_query, be_data_row, be_portal_suspended:
+		// Ignore.
+		case be_command_complete:
+			cur := cursor{data: payload}
+			raw, rerr := cur.read_cstring()
+			if rerr != nil {
+				c.broken = true
+				return tag, rerr
+			}
+			tag = parse_command_tag(raw)
+		case be_param_status:
+			k, v, perr := parse_param_status(payload)
+			if perr == nil {
+				c.server_params[k] = v
+			}
+		case be_notice:
+			if c.on_notice != nil {
+				c.on_notice(notice_from_error(parse_error_fields(payload)))
+			}
+		case be_error:
+			if first_err == nil {
+				first_err = parse_error_fields(payload)
+			}
+		case be_ready:
+			if len(payload) < 1 {
+				c.broken = true
+				return tag, protocol_error("truncated ReadyForQuery")
+			}
+			c.tx_status = payload[0]
+			c.last_used_ns = time.monotonic_now()
+			return tag, first_err
+		default:
+			c.broken = true
+			return tag, protocol_error("unexpected message during exec")
+		}
+	}
+	return tag, first_err
+}
+
+fn (c *Conn) clear_busy() void {
+	c.busy = false
+}
+
+// query runs a SQL query using the extended query protocol and returns streaming Rows.
+// Call `rows.close()` when finished to release the connection.
+pub fn (c *Conn) query(sql str, args ...any) (*Rows, error) {
+	try c.check_ready()
+	params, oids := try encode_params(args)
+
+	c.wbuf.reset()
+	try append_parse_msg(&c.wbuf, "", sql, oids)
+	try append_bind_msg(&c.wbuf, "", "", params, nil)
+	try append_describe_msg(&c.wbuf, 'P', "")
+	try append_execute_msg(&c.wbuf, "", 0)
+	append_sync_msg(&c.wbuf)
+
+	c.busy = true
+	if err := c.write_msg(c.wbuf.data); err != nil {
+		c.busy = false
+		return nil, err
+	}
+	return c.read_query_head(nil, false)
+}
+
+fn (c *Conn) read_query_head(preset_cols []ColumnDesc, has_preset_cols bool) (*Rows, error) {
+	var cols []ColumnDesc
+	if has_preset_cols {
+		cols = preset_cols
+	}
+	var first_err error
+	for {
+		kind, payload, err := c.read_msg()
+		if err != nil {
+			c.busy = false
+			return nil, err
+		}
+		switch kind {
+		case be_parse_complete:
+		// Continue.
+		case be_bind_complete:
+			if has_preset_cols {
+				return &Rows{conn: c, cols: cols}, nil
+			}
+		case be_row_desc:
+			parsed, perr := parse_row_description(payload)
+			if perr != nil {
+				c.broken = true
+				c.busy = false
+				return nil, perr
+			}
+			return &Rows{conn: c, cols: parsed}, nil
+		case be_no_data:
+			return &Rows{conn: c}, nil
+		case be_command_complete:
+			cur := cursor{data: payload}
+			raw, rerr := cur.read_cstring()
+			var tag CommandTag
+			if rerr == nil {
+				tag = parse_command_tag(raw)
+			}
+			rows := &Rows{conn: c, cols: cols, cmd_tag: tag}
+			if err := c.drain_to_ready_into(rows); err != nil {
+				c.busy = false
+				return nil, err
+			}
+			rows.done = true
+			c.busy = false
+			return rows, nil
+		case be_empty_query:
+			rows := &Rows{conn: c, cols: cols}
+			if err := c.drain_to_ready_into(rows); err != nil {
+				c.busy = false
+				return nil, err
+			}
+			rows.done = true
+			c.busy = false
+			return rows, nil
+		case be_param_status:
+			k, v, perr := parse_param_status(payload)
+			if perr == nil {
+				c.server_params[k] = v
+			}
+		case be_notice:
+			if c.on_notice != nil {
+				c.on_notice(notice_from_error(parse_error_fields(payload)))
+			}
+		case be_error:
+			if first_err == nil {
+				first_err = parse_error_fields(payload)
+			}
+		case be_ready:
+			if len(payload) >= 1 {
+				c.tx_status = payload[0]
+			}
+			c.last_used_ns = time.monotonic_now()
+			c.busy = false
+			if first_err != nil {
+				return nil, first_err
+			}
+			return &Rows{conn: c, cols: cols, done: true}, nil
+		default:
+			c.broken = true
+			c.busy = false
+			return nil, protocol_error("unexpected message reading query header")
+		}
+	}
+	return nil, nil
+}
+
+fn (c *Conn) drain_to_ready_into(r *Rows) error {
+	for {
+		kind, payload, err := c.read_msg()
+		if err != nil {
+			return err
+		}
+		switch kind {
+		case be_data_row, be_portal_suspended, be_command_complete, be_empty_query, be_no_data, be_parse_complete, be_bind_complete, be_close_complete:
+		// Ignore while draining.
+		case be_param_status:
+			k, v, perr := parse_param_status(payload)
+			if perr == nil {
+				c.server_params[k] = v
+			}
+		case be_notice:
+			if c.on_notice != nil {
+				c.on_notice(notice_from_error(parse_error_fields(payload)))
+			}
+		case be_error:
+			if r.last_err == nil {
+				r.last_err = parse_error_fields(payload)
+			}
+		case be_ready:
+			if len(payload) < 1 {
+				c.broken = true
+				return protocol_error("truncated ReadyForQuery")
+			}
+			c.tx_status = payload[0]
+			c.last_used_ns = time.monotonic_now()
+			return nil
+		default:
+			c.broken = true
+			return protocol_error("unexpected message while draining result set")
+		}
+	}
+	return nil
+}
+
+// Rows streams result rows from a PostgreSQL query.
+// Always call `close` when done to ensure the connection is returned to its pool.
+pub type Rows struct {
+	conn       *Conn
+	cols       []ColumnDesc
+	cur_row    []data_field
+	cmd_tag    CommandTag
+	last_err   error
+	done       bool
+	released   bool
+	on_release fn(*Conn) void
+}
+
+// columns returns metadata for each column in the result set.
+pub fn (r *Rows) columns() []ColumnDesc {
+	return r.cols
+}
+
+// tag returns the CommandTag once iteration has reached the end of the result set.
+pub fn (r *Rows) tag() CommandTag {
+	return r.cmd_tag
+}
+
+// err returns the error encountered while iterating rows, if any.
+pub fn (r *Rows) err() error {
+	return r.last_err
+}
+
+fn (r *Rows) finish() void {
+	r.done = true
+	r.cur_row = nil
+	if !r.released {
+		r.released = true
+		if r.conn != nil {
+			r.conn.busy = false
+			if r.on_release != nil {
+				cb := r.on_release
+				r.on_release = nil
+				cb(r.conn)
+			}
+		}
+	}
+}
+
+// next advances to the next row, returning false at the end of results or on error.
+pub fn (r *Rows) next() bool {
+	if r == nil || r.done {
+		if r != nil {
+			r.finish()
+		}
+		return false
+	}
+	for {
+		kind, payload, err := r.conn.read_msg()
+		if err != nil {
+			r.last_err = err
+			r.finish()
+			return false
+		}
+		switch kind {
+		case be_data_row:
+			fields, perr := parse_data_row(payload)
+			if perr != nil {
+				r.conn.broken = true
+				r.last_err = perr
+				r.finish()
+				return false
+			}
+			r.cur_row = fields
+			return true
+		case be_command_complete:
+			cur := cursor{data: payload}
+			raw, rerr := cur.read_cstring()
+			if rerr == nil {
+				r.cmd_tag = parse_command_tag(raw)
+			}
+		case be_empty_query, be_no_data, be_portal_suspended:
+		// Continue until ReadyForQuery.
+		case be_param_status:
+			k, v, perr := parse_param_status(payload)
+			if perr == nil {
+				r.conn.server_params[k] = v
+			}
+		case be_notice:
+			if r.conn.on_notice != nil {
+				r.conn.on_notice(notice_from_error(parse_error_fields(payload)))
+			}
+		case be_error:
+			if r.last_err == nil {
+				r.last_err = parse_error_fields(payload)
+			}
+		case be_ready:
+			if len(payload) < 1 {
+				r.conn.broken = true
+				r.last_err = protocol_error("truncated ReadyForQuery")
+			} else {
+				r.conn.tx_status = payload[0]
+				r.conn.last_used_ns = time.monotonic_now()
+			}
+			r.finish()
+			return false
+		default:
+			r.conn.broken = true
+			r.last_err = protocol_error("unexpected message while reading rows")
+			r.finish()
+			return false
+		}
+	}
+	return false
+}
+
+// scan decodes the current row's columns into destination pointers.
+// Supports built-in scalar pointers, nullable `**T` pointers, `*time.Time`,
+// `*[]u8`, `*[16]u8`, `*Value`, and `Decoder` implementations.
+pub fn (r *Rows) scan(dst ...any) error {
+	if r == nil || r.cur_row == nil {
+		return errors.new("pg: scan called without current row")
+	}
+	return scan_fields(r.cols, r.cur_row, dst)
+}
+
+// values decodes the current row into a slice of dynamic `Value` items.
+pub fn (r *Rows) values() ([]Value, error) {
+	if r == nil || r.cur_row == nil {
+		return nil, errors.new("pg: values called without current row")
+	}
+	out := make([]Value, 0, len(r.cur_row))
+	for i := 0; i < len(r.cur_row); i++ {
+		val := try decode_pg_value(r.cur_row[i].data, r.cur_row[i].is_null, r.cols[i])
+		out = append(out, val)
+	}
+	return out, nil
+}
+
+// close drains any unread rows and releases the underlying connection.
+pub fn (r *Rows) close() error {
+	if r == nil {
+		return nil
+	}
+	var err error
+	if !r.done {
+		err = r.conn.drain_to_ready_into(r)
+	}
+	r.finish()
+	return err
+}
+
+fn (r *Rows) close_quiet() void {
+	if r == nil {
+		return
+	}
+	if err := r.close(); err != nil && r.last_err == nil {
+		r.last_err = err
+	}
+}
+
+// all returns a push iterator over the remaining rows.
+// It closes the row cursor automatically when iteration ends, breaks, or returns early.
+// Check `rows.err()` after the loop for query or transport errors.
+pub fn (r *Rows) all() iter.Seq<*Rows> {
+	return yield => {
+		if r == nil {
+			return
+		}
+		defer r.close_quiet()
+		for r.next() {
+			if !yield(r) {
+				return
+			}
+		}
+	}
+}
+
+// all_values returns a push iterator decoding each remaining row into `[]Value`.
+// It closes the row cursor automatically and records any error in `rows.err()`.
+pub fn (r *Rows) all_values() iter.Seq<[]Value> {
+	return yield => {
+		if r == nil {
+			return
+		}
+		defer r.close_quiet()
+		for r.next() {
+			vals, err := r.values()
+			if err != nil {
+				if r.last_err == nil {
+					r.last_err = err
+				}
+				return
+			}
+			if !yield(vals) {
+				return
+			}
+		}
+	}
+}
+
+// Prepared statements.
+
+// Stmt represents a server-side prepared statement bound to a `*Conn`.
+pub type Stmt struct {
+	conn   *Conn
+	name   str
+	params []u32
+	cols   []ColumnDesc
+	closed bool
+}
+
+// prepare parses and describes a SQL statement on `c`.
+pub fn (c *Conn) prepare(sql str) (*Stmt, error) {
+	try c.check_ready()
+	c.next_stmt_id++
+	name := "baf_pg_stmt_" + strconv.itoa(c.next_stmt_id)
+
+	c.wbuf.reset()
+	try append_parse_msg(&c.wbuf, name, sql, nil)
+	try append_describe_msg(&c.wbuf, 'S', name)
+	append_sync_msg(&c.wbuf)
+
+	c.busy = true
+	if err := c.write_msg(c.wbuf.data); err != nil {
+		c.busy = false
+		return nil, err
+	}
+	defer c.clear_busy()
+
+	var param_oids []u32
+	var cols []ColumnDesc
+	var first_err error
+
+	for {
+		kind, payload, err := c.read_msg()
+		if err != nil {
+			return nil, err
+		}
+		switch kind {
+		case be_parse_complete, be_no_data:
+		// Continue.
+		case be_param_desc:
+			oids, perr := parse_param_description(payload)
+			if perr != nil {
+				c.broken = true
+				return nil, perr
+			}
+			param_oids = oids
+		case be_row_desc:
+			parsed, rerr := parse_row_description(payload)
+			if rerr != nil {
+				c.broken = true
+				return nil, rerr
+			}
+			cols = parsed
+		case be_param_status:
+			k, v, perr := parse_param_status(payload)
+			if perr == nil {
+				c.server_params[k] = v
+			}
+		case be_notice:
+			if c.on_notice != nil {
+				c.on_notice(notice_from_error(parse_error_fields(payload)))
+			}
+		case be_error:
+			if first_err == nil {
+				first_err = parse_error_fields(payload)
+			}
+		case be_ready:
+			if len(payload) < 1 {
+				c.broken = true
+				return nil, protocol_error("truncated ReadyForQuery")
+			}
+			c.tx_status = payload[0]
+			c.last_used_ns = time.monotonic_now()
+			if first_err != nil {
+				return nil, first_err
+			}
+			return &Stmt{
+				conn: c,
+				name: name,
+				params: param_oids,
+				cols: cols,
+			}, nil
+		default:
+			c.broken = true
+			return nil, protocol_error("unexpected message during prepare")
+		}
+	}
+	return nil, nil
+}
+
+// columns returns the result column descriptions reported when preparing `s`.
+pub fn (s *Stmt) columns() []ColumnDesc {
+	return s.cols
+}
+
+// param_oids returns the inferred parameter type OIDs reported when preparing `s`.
+pub fn (s *Stmt) param_oids() []u32 {
+	return s.params
+}
+
+// exec executes the prepared statement and returns its CommandTag.
+pub fn (s *Stmt) exec(args ...any) (CommandTag, error) {
+	if s == nil || s.closed {
+		return CommandTag{}, err_closed()
+	}
+	try s.conn.check_ready()
+	params, _ := try encode_params(args)
+
+	s.conn.wbuf.reset()
+	try append_bind_msg(&s.conn.wbuf, "", s.name, params, nil)
+	try append_execute_msg(&s.conn.wbuf, "", 0)
+	append_sync_msg(&s.conn.wbuf)
+
+	s.conn.busy = true
+	if err := s.conn.write_msg(s.conn.wbuf.data); err != nil {
+		s.conn.busy = false
+		return CommandTag{}, err
+	}
+	return s.conn.drain_exec()
+}
+
+// query executes the prepared statement and returns streaming Rows.
+pub fn (s *Stmt) query(args ...any) (*Rows, error) {
+	if s == nil || s.closed {
+		return nil, err_closed()
+	}
+	try s.conn.check_ready()
+	params, _ := try encode_params(args)
+
+	s.conn.wbuf.reset()
+	try append_bind_msg(&s.conn.wbuf, "", s.name, params, nil)
+	try append_execute_msg(&s.conn.wbuf, "", 0)
+	append_sync_msg(&s.conn.wbuf)
+
+	s.conn.busy = true
+	if err := s.conn.write_msg(s.conn.wbuf.data); err != nil {
+		s.conn.busy = false
+		return nil, err
+	}
+	return s.conn.read_query_head(s.cols, true)
+}
+
+// close deallocates the prepared statement on the server.
+pub fn (s *Stmt) close() error {
+	if s == nil || s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.conn == nil || s.conn.closed || s.conn.broken {
+		return nil
+	}
+	try s.conn.check_ready()
+
+	s.conn.wbuf.reset()
+	try append_close_msg(&s.conn.wbuf, 'S', s.name)
+	append_sync_msg(&s.conn.wbuf)
+
+	s.conn.busy = true
+	if err := s.conn.write_msg(s.conn.wbuf.data); err != nil {
+		s.conn.busy = false
+		return err
+	}
+	_, err := s.conn.drain_exec()
+	return err
+}
+
+// Transactions.
+
+fn build_begin_sql(opts TxOptions) str {
+	return "BEGIN" + opts.isolation.sql_clause() + opts.access_mode.sql_clause() + opts.deferrable.sql_clause()
+}
+
+// Tx represents an open PostgreSQL transaction.
+// Call `commit` or `rollback` (safe to `defer tx.rollback()`) to finish it.
+pub type Tx struct {
+	conn       *Conn
+	done       bool
+	on_release fn(*Conn) void
+}
+
+// begin starts a transaction with server-default options.
+pub fn (c *Conn) begin() (*Tx, error) {
+	return c.begin_options(TxOptions{})
+}
+
+// begin_options starts a transaction configured by `opts`.
+pub fn (c *Conn) begin_options(opts TxOptions) (*Tx, error) {
+	_, err := c.exec(build_begin_sql(opts))
+	if err != nil {
+		return nil, err
+	}
+	return &Tx{conn: c}, nil
+}
+
+// with_tx executes `f` inside a transaction, committing on `nil` and rolling back on error.
+pub fn (c *Conn) with_tx(f fn(*Tx) error) error {
+	return c.with_tx_options(TxOptions{}, f)
+}
+
+// with_tx_options executes `f` inside a transaction configured by `opts`.
+pub fn (c *Conn) with_tx_options(opts TxOptions, f fn(*Tx) error) error {
+	tx := try c.begin_options(opts)
+	err := f(tx)
+	if err != nil {
+		_ = tx.rollback()
+		return err
+	}
+	return tx.commit()
+}
+
+fn (tx *Tx) release() void {
+	tx.done = true
+	if tx.on_release != nil {
+		cb := tx.on_release
+		tx.on_release = nil
+		cb(tx.conn)
+	}
+}
+
+// exec runs a SQL statement within the transaction.
+pub fn (tx *Tx) exec(sql str, args ...any) (CommandTag, error) {
+	if tx == nil || tx.done {
+		return CommandTag{}, errors.new("pg: transaction is closed")
+	}
+	return tx.conn.exec(sql, ...args)
+}
+
+// query runs a SQL query within the transaction.
+pub fn (tx *Tx) query(sql str, args ...any) (*Rows, error) {
+	if tx == nil || tx.done {
+		return nil, errors.new("pg: transaction is closed")
+	}
+	return tx.conn.query(sql, ...args)
+}
+
+// commit commits the transaction and releases its connection back to the pool (if pooled).
+pub fn (tx *Tx) commit() error {
+	if tx == nil || tx.done {
+		return errors.new("pg: transaction is closed")
+	}
+	tag, err := tx.conn.exec("COMMIT")
+	tx.release()
+	if err != nil {
+		return err
+	}
+	if tag.command == "ROLLBACK" {
+		return errors.new("pg: transaction rolled back")
+	}
+	return nil
+}
+
+// rollback aborts the transaction and releases its connection back to the pool.
+// Calling rollback after commit or a prior rollback is a no-op returning nil.
+pub fn (tx *Tx) rollback() error {
+	if tx == nil || tx.done {
+		return nil
+	}
+	if tx.conn.busy {
+		tx.conn.broken = true
+		tx.release()
+		return errors.new("pg: rollback called with active result set")
+	}
+	var err error
+	if !tx.conn.closed && !tx.conn.broken {
+		if task.canceled() {
+			err = task.shield(time.seconds(5), (s task.Scope) error => {
+				_, rerr := tx.conn.exec("ROLLBACK")
+				return rerr
+			})
+		} else {
+			_, err = tx.conn.exec("ROLLBACK")
+		}
+		if err != nil {
+			tx.conn.broken = true
+		}
+	}
+	tx.release()
+	return err
+}

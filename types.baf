@@ -1,0 +1,481 @@
+//! Public types, configuration structs, interfaces, and OID constants.
+
+import (
+	"encoding/json"
+	"errors"
+	"net/tls"
+	"time"
+)
+
+// Common built-in PostgreSQL type OIDs.
+pub const oid_bool u32 = 16
+pub const oid_bytea u32 = 17
+pub const oid_char u32 = 18
+pub const oid_name u32 = 19
+pub const oid_int8 u32 = 20
+pub const oid_int2 u32 = 21
+pub const oid_int4 u32 = 23
+pub const oid_text u32 = 25
+pub const oid_oid u32 = 26
+pub const oid_json u32 = 114
+pub const oid_float4 u32 = 700
+pub const oid_float8 u32 = 701
+pub const oid_varchar u32 = 1043
+pub const oid_bpchar u32 = 1042
+pub const oid_date u32 = 1082
+pub const oid_time u32 = 1083
+pub const oid_timestamp u32 = 1114
+pub const oid_timestamptz u32 = 1184
+pub const oid_numeric u32 = 1700
+pub const oid_uuid u32 = 2950
+pub const oid_jsonb u32 = 3802
+
+// SSLMode controls TLS negotiation when connecting to PostgreSQL.
+// Note that Baf's `net/tls` supports TLS 1.3 only.
+pub type SSLMode enum {
+	// Try TLS first and fall back to plaintext if the server refuses SSL.
+	prefer
+	// Never attempt TLS.
+	disable
+	// Try plaintext first and upgrade to TLS if the server requires SSL.
+	allow
+	// Require TLS encryption without verifying the server certificate chain.
+	require
+	// Require TLS and verify the server certificate chain against trusted roots.
+	verify_ca
+	// Require TLS and verify both the certificate chain and the server hostname.
+	verify_full
+}
+
+// Reports whether SSL negotiation should be attempted before startup.
+fn (m SSLMode) attempts_ssl() bool {
+	return m != .disable && m != .allow
+}
+
+// Reports whether the server's certificate chain must be verified.
+fn (m SSLMode) verifies_chain() bool {
+	return m == .verify_ca || m == .verify_full
+}
+
+// Reports whether the server's hostname or IP must match its certificate.
+fn (m SSLMode) verifies_hostname() bool {
+	return m == .verify_full
+}
+
+// IsolationLevel sets the SQL transaction isolation level.
+pub type IsolationLevel enum {
+	server_default
+	read_uncommitted
+	read_committed
+	repeatable_read
+	serializable
+}
+
+fn (l IsolationLevel) sql_clause() str {
+	switch l {
+	case .server_default:
+		return ""
+	case .read_uncommitted:
+		return " ISOLATION LEVEL READ UNCOMMITTED"
+	case .read_committed:
+		return " ISOLATION LEVEL READ COMMITTED"
+	case .repeatable_read:
+		return " ISOLATION LEVEL REPEATABLE READ"
+	case .serializable:
+		return " ISOLATION LEVEL SERIALIZABLE"
+	}
+}
+
+// AccessMode sets whether a transaction permits writes.
+pub type AccessMode enum {
+	server_default
+	read_write
+	read_only
+}
+
+fn (m AccessMode) sql_clause() str {
+	switch m {
+	case .server_default:
+		return ""
+	case .read_write:
+		return " READ WRITE"
+	case .read_only:
+		return " READ ONLY"
+	}
+}
+
+// DeferrableMode controls whether a serializable read-only transaction may defer.
+pub type DeferrableMode enum {
+	server_default
+	deferrable
+	not_deferrable
+}
+
+fn (m DeferrableMode) sql_clause() str {
+	switch m {
+	case .server_default:
+		return ""
+	case .deferrable:
+		return " DEFERRABLE"
+	case .not_deferrable:
+		return " NOT DEFERRABLE"
+	}
+}
+
+// TxOptions configures a transaction started with `begin_options` or `with_tx_options`.
+pub type TxOptions struct {
+	pub isolation   IsolationLevel
+	pub access_mode AccessMode
+	pub deferrable  DeferrableMode
+}
+
+// Notice holds fields from a PostgreSQL NoticeResponse message.
+pub type Notice struct {
+	pub severity           str
+	pub severity_localized str
+	pub code               str
+	pub message            str
+	pub detail             str
+	pub hint               str
+	pub position           str
+	pub internal_position  str
+	pub internal_query     str
+	pub where              str
+	pub schema             str
+	pub table              str
+	pub column             str
+	pub data_type          str
+	pub constraint         str
+	pub file               str
+	pub line               str
+	pub routine            str
+}
+
+// Config configures a single PostgreSQL connection.
+pub type Config struct {
+	// Server hostname or IP address. Empty defaults to "localhost".
+	pub host              str
+	// TCP port number. 0 defaults to 5432.
+	pub port              i64
+	// Database name. Empty defaults to `user`.
+	pub database          str
+	// PostgreSQL role name.
+	pub user              str
+	// Password used for SCRAM-SHA-256 or cleartext authentication.
+	pub password          str
+	// TLS negotiation mode. Defaults to `.prefer`.
+	pub ssl_mode          SSLMode
+	// Optional base TLS configuration. `server_name` defaults to `host` for `.verify_full`.
+	pub tls_config        *tls.Config
+	// Timeout for TCP dial, TLS upgrade, and startup handshake.
+	// 0 defaults to 10 seconds; a negative value disables the timeout.
+	pub connect_timeout   time.Duration
+	// Optional `application_name` runtime parameter sent during startup.
+	pub application_name  str
+	// Additional startup runtime parameters (e.g. `search_path`).
+	pub params            map[str]str
+	// Maximum size in bytes accepted for a single backend protocol message.
+	// 0 defaults to 64 MiB.
+	pub max_message_bytes i64
+	// Optional callback invoked for server NoticeResponse messages.
+	pub on_notice         fn(Notice) void
+}
+
+// PoolConfig configures a PostgreSQL connection pool.
+pub type PoolConfig struct {
+	// Server hostname or IP address. Empty defaults to "localhost".
+	pub host              str
+	// TCP port number. 0 defaults to 5432.
+	pub port              i64
+	// Database name. Empty defaults to `user`.
+	pub database          str
+	// PostgreSQL role name.
+	pub user              str
+	// Password used for SCRAM-SHA-256 or cleartext authentication.
+	pub password          str
+	// TLS negotiation mode. Defaults to `.prefer`.
+	pub ssl_mode          SSLMode
+	// Optional base TLS configuration.
+	pub tls_config        *tls.Config
+	// Timeout for establishing each new connection.
+	// 0 defaults to 10 seconds; a negative value disables the timeout.
+	pub connect_timeout   time.Duration
+	// Optional `application_name` runtime parameter sent during startup.
+	pub application_name  str
+	// Additional startup runtime parameters.
+	pub params            map[str]str
+	// Maximum size in bytes accepted for a single backend protocol message.
+	// 0 defaults to 64 MiB.
+	pub max_message_bytes i64
+	// Optional callback invoked for server NoticeResponse messages.
+	pub on_notice         fn(Notice) void
+	// Maximum total open connections in the pool. 0 defaults to 8.
+	pub max_conns         i64
+	// Minimum connections opened eagerly by `open_pool`. Defaults to 0.
+	pub min_conns         i64
+	// Maximum duration a connection may stay idle before being closed.
+	// 0 defaults to 5 minutes; a negative value disables the idle limit.
+	pub max_conn_idle     time.Duration
+	// Maximum lifetime of a connection before being recycled.
+	// 0 defaults to 1 hour; a negative value disables the lifetime limit.
+	pub max_conn_lifetime time.Duration
+}
+
+fn (pc PoolConfig) conn_config() Config {
+	return Config{
+		host: pc.host,
+		port: pc.port,
+		database: pc.database,
+		user: pc.user,
+		password: pc.password,
+		ssl_mode: pc.ssl_mode,
+		tls_config: pc.tls_config,
+		connect_timeout: pc.connect_timeout,
+		application_name: pc.application_name,
+		params: pc.params,
+		max_message_bytes: pc.max_message_bytes,
+		on_notice: pc.on_notice,
+	}
+}
+
+// PoolStats reports a snapshot of pool connection counts.
+pub type PoolStats struct {
+	pub total_conns    i64
+	pub idle_conns     i64
+	pub acquired_conns i64
+	pub max_conns      i64
+}
+
+// CommandTag describes the outcome of a SQL command.
+pub type CommandTag struct {
+	// Command verb such as "INSERT", "UPDATE", "DELETE", "SELECT", or "CREATE TABLE".
+	pub command       str
+	// Row count reported by the server, or 0 if the command reports no count.
+	pub rows_affected i64
+}
+
+// ColumnDesc describes one column returned by a query or prepared statement.
+pub type ColumnDesc struct {
+	pub name      str
+	pub table_oid u32
+	pub attr_num  i16
+	pub type_oid  u32
+	pub type_size i16
+	pub type_mod  i32
+	// Wire format code: 0 for text, 1 for binary.
+	pub format    i16
+}
+
+// Querier is implemented by `*Conn`, `*Pool`, and `*Tx`.
+pub type Querier interface {
+	exec(sql str, args ...any) (CommandTag, error)
+	query(sql str, args ...any) (*Rows, error)
+}
+
+// Value represents a dynamic PostgreSQL column or parameter value.
+pub type Value enum {
+	null
+	bool(bool)
+	int(i64)
+	float(f64)
+	text(str)
+	bytes([]u8)
+	timestamp(time.Time)
+	json([]u8)
+	uuid([16]u8)
+}
+
+// is_null reports whether v is SQL NULL.
+pub fn (v Value) is_null() bool {
+	switch v {
+	case .null:
+		return true
+	default:
+		return false
+	}
+}
+
+// as_bool returns the payload when v is `.bool`.
+pub fn (v Value) as_bool() (bool, bool) {
+	switch v {
+	case .bool(b):
+		return b, true
+	default:
+		return false, false
+	}
+}
+
+// as_i64 returns the payload when v is `.int`.
+pub fn (v Value) as_i64() (i64, bool) {
+	switch v {
+	case .int(n):
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+// as_f64 returns the payload when v is `.float`.
+pub fn (v Value) as_f64() (f64, bool) {
+	switch v {
+	case .float(f):
+		return f, true
+	default:
+		return 0.0, false
+	}
+}
+
+// as_str returns the payload when v is `.text`.
+pub fn (v Value) as_str() (str, bool) {
+	switch v {
+	case .text(s):
+		return s, true
+	default:
+		return "", false
+	}
+}
+
+// as_bytes returns the payload when v is `.bytes`.
+pub fn (v Value) as_bytes() ([]u8, bool) {
+	switch v {
+	case .bytes(b):
+		return b, true
+	default:
+		return nil, false
+	}
+}
+
+// as_time returns the payload when v is `.timestamp`.
+pub fn (v Value) as_time() (time.Time, bool) {
+	switch v {
+	case .timestamp(t):
+		return t, true
+	default:
+		return time.Time{}, false
+	}
+}
+
+// as_json returns the payload when v is `.json`.
+pub fn (v Value) as_json() ([]u8, bool) {
+	switch v {
+	case .json(b):
+		return b, true
+	default:
+		return nil, false
+	}
+}
+
+// as_uuid returns the payload when v is `.uuid`.
+pub fn (v Value) as_uuid() ([16]u8, bool) {
+	switch v {
+	case .uuid(u):
+		return u, true
+	default:
+		return [16]u8{}, false
+	}
+}
+
+// Option represents a nullable PostgreSQL column or parameter value without
+// heap-allocating scalars. It implements both `Encoder` and `Decoder`.
+pub type Option<T> enum {
+	none
+	some(T)
+}
+
+// is_none reports whether o holds no value (SQL NULL).
+pub fn (o Option<T>) is_none() bool {
+	switch o {
+	case .none:
+		return true
+	case .some:
+		return false
+	}
+}
+
+// is_some reports whether o holds a non-NULL value.
+pub fn (o Option<T>) is_some() bool {
+	return !o.is_none()
+}
+
+// get returns the contained value and true, or the zero value and false.
+pub fn (o Option<T>) get() (T, bool) {
+	switch o {
+	case .none:
+		var zero T
+		return zero, false
+	case .some(v):
+		return v, true
+	}
+}
+
+// unwrap_or returns the contained value, or fallback when o is `.none`.
+pub fn (o Option<T>) unwrap_or(fallback T) T {
+	switch o {
+	case .none:
+		return fallback
+	case .some(v):
+		return v
+	}
+}
+
+// encode_pg encodes `.none` as SQL NULL and `.some(v)` via `to_value`.
+pub fn (o Option<T>) encode_pg() (Value, error) {
+	switch o {
+	case .none:
+		return .null, nil
+	case .some(v):
+		return to_value<T>(v)
+	}
+}
+
+// decode_pg decodes SQL NULL into `.none` and any other value into `.some(T)`.
+pub fn (o *Option<T>) decode_pg(val Value) error {
+	if val.is_null() {
+		*o = .none
+		return nil
+	}
+	var inner T
+	try assign_value(&inner, val)
+	*o = .some(inner)
+	return nil
+}
+
+// Encoder converts a custom type into a PostgreSQL parameter Value.
+pub type Encoder interface {
+	encode_pg() (Value, error)
+}
+
+// Decoder populates a custom type from a PostgreSQL column Value.
+pub type Decoder interface {
+	decode_pg(val Value) error
+}
+
+// JSON wraps any JSON-marshalable type so it encodes to and decodes from
+// PostgreSQL `json` and `jsonb` columns automatically.
+pub type JSON<T> struct {
+	pub value T
+}
+
+// Encodes `j.value` as a JSON payload for PostgreSQL.
+pub fn (j JSON<T>) encode_pg() (Value, error) {
+	data := try json.marshal(&j.value)
+	return .json(data), nil
+}
+
+// Decodes a PostgreSQL `json`, `jsonb`, `text`, or `bytea` column into `j.value`.
+pub fn (j *JSON<T>) decode_pg(val Value) error {
+	switch val {
+	case .json(data):
+		return json.unmarshal(data, &j.value)
+	case .bytes(data):
+		return json.unmarshal(data, &j.value)
+	case .text(s):
+		return json.unmarshal_string(s, &j.value)
+	case .null:
+		var zero T
+		j.value = zero
+		return nil
+	default:
+		return errors.new("pg: cannot decode value into JSON")
+	}
+}

@@ -1,0 +1,575 @@
+// PostgreSQL v3 wire protocol framing and message parsers.
+
+import (
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"io"
+	"strconv"
+	"strings"
+)
+
+const default_max_message_bytes i64 = 64 * 1024 * 1024
+const protocol_version_3 u32 = 196608 // (3 << 16) | 0
+const ssl_request_code u32 = 80877103
+const cancel_request_code u32 = 80877102
+
+// Frontend message identifiers.
+const msg_parse u8 = 'P'
+const msg_bind u8 = 'B'
+const msg_describe u8 = 'D'
+const msg_execute u8 = 'E'
+const msg_close u8 = 'C'
+const msg_sync u8 = 'S'
+const msg_flush u8 = 'H'
+const msg_query u8 = 'Q'
+const msg_password u8 = 'p'
+const msg_terminate u8 = 'X'
+
+// Backend message identifiers.
+const be_auth u8 = 'R'
+const be_param_status u8 = 'S'
+const be_backend_key u8 = 'K'
+const be_ready u8 = 'Z'
+const be_row_desc u8 = 'T'
+const be_param_desc u8 = 't'
+const be_data_row u8 = 'D'
+const be_command_complete u8 = 'C'
+const be_empty_query u8 = 'I'
+const be_parse_complete u8 = '1'
+const be_bind_complete u8 = '2'
+const be_close_complete u8 = '3'
+const be_no_data u8 = 'n'
+const be_portal_suspended u8 = 's'
+const be_notice u8 = 'N'
+const be_error u8 = 'E'
+
+// Authentication sub-codes.
+const auth_ok i32 = 0
+const auth_cleartext i32 = 3
+const auth_md5 i32 = 5
+const auth_sasl i32 = 10
+const auth_sasl_continue i32 = 11
+const auth_sasl_final i32 = 12
+
+type wire_reader struct {
+	r         *bufio.Reader
+	max_bytes i64
+	hdr       [5]u8
+}
+
+fn new_wire_reader(rd io.Reader, max_bytes i64) wire_reader {
+	limit := max_bytes
+	if limit <= 0 {
+		limit = default_max_message_bytes
+	}
+	return wire_reader{
+		r: bufio.new_reader_size(rd, 8192),
+		max_bytes: limit,
+	}
+}
+
+// Reads one backend message (type byte + payload without the 4-byte length word).
+fn (w *wire_reader) read_message() (u8, []u8, error) {
+	_, err := io.read_full(w.r, w.hdr[:])
+	if err != nil {
+		return 0, nil, err
+	}
+	kind := w.hdr[0]
+	msg_len := i64(i32(binary.big_endian().u32(w.hdr[1:5])))
+	if msg_len < 4 {
+		return 0, nil, protocol_error("invalid message length")
+	}
+	if msg_len > w.max_bytes {
+		return 0, nil, protocol_error("message exceeds max_message_bytes")
+	}
+	payload_len := msg_len - 4
+	if payload_len == 0 {
+		return kind, nil, nil
+	}
+	payload := make([]u8, payload_len)
+	_, err = io.read_full(w.r, payload)
+	if err != nil {
+		return 0, nil, err
+	}
+	return kind, payload, nil
+}
+
+fn (w *wire_reader) read_byte() (u8, error) {
+	return w.r.read_byte()
+}
+
+type msg_buf struct {
+	data []u8
+}
+
+fn (m *msg_buf) reset() void {
+	m.data = m.data[:0]
+}
+
+fn (m *msg_buf) start_msg(kind u8) i64 {
+	off := len(m.data)
+	m.data = append(m.data, kind, 0, 0, 0, 0)
+	return off
+}
+
+fn (m *msg_buf) start_untyped() i64 {
+	off := len(m.data)
+	m.data = append(m.data, 0, 0, 0, 0)
+	return off
+}
+
+fn (m *msg_buf) end_msg(start i64) void {
+	length := len(m.data) - start - 1
+	binary.big_endian().put_u32(m.data[start + 1:start + 5], u32(length))
+}
+
+fn (m *msg_buf) end_untyped(start i64) void {
+	length := len(m.data) - start
+	binary.big_endian().put_u32(m.data[start:start + 4], u32(length))
+}
+
+fn (m *msg_buf) write_u8(v u8) void {
+	m.data = append(m.data, v)
+}
+
+fn (m *msg_buf) write_i16(v i16) void {
+	m.data = binary.big_endian().append_u16(m.data, u16(v))
+}
+
+fn (m *msg_buf) write_i32(v i32) void {
+	m.data = binary.big_endian().append_u32(m.data, u32(v))
+}
+
+fn (m *msg_buf) write_u32(v u32) void {
+	m.data = binary.big_endian().append_u32(m.data, v)
+}
+
+fn (m *msg_buf) write_bytes(b []u8) void {
+	m.data = append(m.data, ...b)
+}
+
+fn (m *msg_buf) write_string(s str) void {
+	m.data = append(m.data, ...s)
+}
+
+fn (m *msg_buf) write_cstring(s str) error {
+	if strings.index_byte(s, 0) >= 0 {
+		return errors.new("pg: string contains NUL byte")
+	}
+	m.data = append(m.data, ...s)
+	m.data = append(m.data, 0)
+	return nil
+}
+
+fn write_all(w io.Writer, data []u8) error {
+	off := 0
+	for off < len(data) {
+		n, err := w.write(data[off:])
+		off += n
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.short_write()
+		}
+	}
+	return nil
+}
+
+type cursor struct {
+	data []u8
+	pos  i64
+}
+
+fn (c *cursor) remaining() i64 {
+	return len(c.data) - c.pos
+}
+
+fn (c *cursor) read_u8() (u8, error) {
+	if c.pos >= len(c.data) {
+		return 0, protocol_error("truncated message")
+	}
+	v := c.data[c.pos]
+	c.pos++
+	return v, nil
+}
+
+fn (c *cursor) read_i16() (i16, error) {
+	if c.remaining() < 2 {
+		return 0, protocol_error("truncated message")
+	}
+	v := i16(binary.big_endian().u16(c.data[c.pos:c.pos + 2]))
+	c.pos += 2
+	return v, nil
+}
+
+fn (c *cursor) read_i32() (i32, error) {
+	if c.remaining() < 4 {
+		return 0, protocol_error("truncated message")
+	}
+	v := i32(binary.big_endian().u32(c.data[c.pos:c.pos + 4]))
+	c.pos += 4
+	return v, nil
+}
+
+fn (c *cursor) read_u32() (u32, error) {
+	if c.remaining() < 4 {
+		return 0, protocol_error("truncated message")
+	}
+	v := binary.big_endian().u32(c.data[c.pos:c.pos + 4])
+	c.pos += 4
+	return v, nil
+}
+
+fn (c *cursor) read_bytes(n i64) ([]u8, error) {
+	if n < 0 || c.remaining() < n {
+		return nil, protocol_error("truncated message")
+	}
+	out := c.data[c.pos:c.pos + n]
+	c.pos += n
+	return out, nil
+}
+
+fn (c *cursor) read_cstring() (str, error) {
+	start := c.pos
+	for c.pos < len(c.data) {
+		if c.data[c.pos] == 0 {
+			s := str(c.data[start:c.pos])
+			c.pos++
+			return s, nil
+		}
+		c.pos++
+	}
+	return "", protocol_error("unterminated cstring")
+}
+
+// Frontend message builders.
+
+fn build_ssl_request() []u8 {
+	var b msg_buf
+	start := b.start_untyped()
+	b.write_u32(ssl_request_code)
+	b.end_untyped(start)
+	return b.data
+}
+
+fn build_cancel_request(pid i32, secret_key i32) []u8 {
+	var b msg_buf
+	start := b.start_untyped()
+	b.write_u32(cancel_request_code)
+	b.write_i32(pid)
+	b.write_i32(secret_key)
+	b.end_untyped(start)
+	return b.data
+}
+
+fn build_startup_message(params map[str]str) ([]u8, error) {
+	var b msg_buf
+	start := b.start_untyped()
+	b.write_u32(protocol_version_3)
+	for k, v := range params {
+		try b.write_cstring(k)
+		try b.write_cstring(v)
+	}
+	b.write_u8(0)
+	b.end_untyped(start)
+	return b.data, nil
+}
+
+fn build_password_message(password str) ([]u8, error) {
+	var b msg_buf
+	start := b.start_msg(msg_password)
+	try b.write_cstring(password)
+	b.end_msg(start)
+	return b.data, nil
+}
+
+fn build_sasl_initial_response(mechanism str, initial []u8) ([]u8, error) {
+	var b msg_buf
+	start := b.start_msg(msg_password)
+	try b.write_cstring(mechanism)
+	b.write_i32(i32(len(initial)))
+	b.write_bytes(initial)
+	b.end_msg(start)
+	return b.data, nil
+}
+
+fn build_sasl_response(data []u8) []u8 {
+	var b msg_buf
+	start := b.start_msg(msg_password)
+	b.write_bytes(data)
+	b.end_msg(start)
+	return b.data
+}
+
+fn append_query_msg(b *msg_buf, sql str) error {
+	start := b.start_msg(msg_query)
+	try b.write_cstring(sql)
+	b.end_msg(start)
+	return nil
+}
+
+fn append_parse_msg(b *msg_buf, name str, sql str, param_oids []u32) error {
+	start := b.start_msg(msg_parse)
+	try b.write_cstring(name)
+	try b.write_cstring(sql)
+	b.write_i16(i16(len(param_oids)))
+	for _, oid := range param_oids {
+		b.write_u32(oid)
+	}
+	b.end_msg(start)
+	return nil
+}
+
+type encoded_param struct {
+	data    []u8
+	oid     u32
+	format  i16
+	is_null bool
+}
+
+fn append_bind_msg(b *msg_buf, portal str, stmt_name str, params []encoded_param, result_formats []i16) error {
+	start := b.start_msg(msg_bind)
+	try b.write_cstring(portal)
+	try b.write_cstring(stmt_name)
+	// Parameter format codes (one per parameter so text and binary params can mix).
+	b.write_i16(i16(len(params)))
+	for _, p := range params {
+		b.write_i16(p.format)
+	}
+	b.write_i16(i16(len(params)))
+	for _, p := range params {
+		if p.is_null {
+			b.write_i32(-1)
+		} else {
+			b.write_i32(i32(len(p.data)))
+			b.write_bytes(p.data)
+		}
+	}
+	// Result format codes (empty => all text).
+	b.write_i16(i16(len(result_formats)))
+	for _, f := range result_formats {
+		b.write_i16(f)
+	}
+	b.end_msg(start)
+	return nil
+}
+
+fn append_describe_msg(b *msg_buf, target u8, name str) error {
+	start := b.start_msg(msg_describe)
+	b.write_u8(target)
+	try b.write_cstring(name)
+	b.end_msg(start)
+	return nil
+}
+
+fn append_execute_msg(b *msg_buf, portal str, max_rows i32) error {
+	start := b.start_msg(msg_execute)
+	try b.write_cstring(portal)
+	b.write_i32(max_rows)
+	b.end_msg(start)
+	return nil
+}
+
+fn append_close_msg(b *msg_buf, target u8, name str) error {
+	start := b.start_msg(msg_close)
+	b.write_u8(target)
+	try b.write_cstring(name)
+	b.end_msg(start)
+	return nil
+}
+
+fn append_sync_msg(b *msg_buf) void {
+	start := b.start_msg(msg_sync)
+	b.end_msg(start)
+}
+
+fn append_terminate_msg(b *msg_buf) void {
+	start := b.start_msg(msg_terminate)
+	b.end_msg(start)
+}
+
+// Backend message parsers.
+
+fn parse_error_fields(payload []u8) *Error {
+	e := new(Error)
+	c := cursor{data: payload}
+	for c.remaining() > 0 {
+		code, err := c.read_u8()
+		if err != nil || code == 0 {
+			break
+		}
+		val, verr := c.read_cstring()
+		if verr != nil {
+			break
+		}
+		switch code {
+		case 'S':
+			e.severity = val
+		case 'V':
+			e.severity_localized = val
+		case 'C':
+			e.code = val
+		case 'M':
+			e.message = val
+		case 'D':
+			e.detail = val
+		case 'H':
+			e.hint = val
+		case 'P':
+			e.position = val
+		case 'p':
+			e.internal_position = val
+		case 'q':
+			e.internal_query = val
+		case 'W':
+			e.where = val
+		case 's':
+			e.schema = val
+		case 't':
+			e.table = val
+		case 'c':
+			e.column = val
+		case 'd':
+			e.data_type = val
+		case 'n':
+			e.constraint = val
+		case 'F':
+			e.file = val
+		case 'L':
+			e.line = val
+		case 'R':
+			e.routine = val
+		default:
+			// Ignore future or unknown fields per protocol specification.
+		}
+	}
+	return e
+}
+
+fn notice_from_error(e *Error) Notice {
+	return Notice{
+		severity: e.severity,
+		severity_localized: e.severity_localized,
+		code: e.code,
+		message: e.message,
+		detail: e.detail,
+		hint: e.hint,
+		position: e.position,
+		internal_position: e.internal_position,
+		internal_query: e.internal_query,
+		where: e.where,
+		schema: e.schema,
+		table: e.table,
+		column: e.column,
+		data_type: e.data_type,
+		constraint: e.constraint,
+		file: e.file,
+		line: e.line,
+		routine: e.routine,
+	}
+}
+
+fn parse_row_description(payload []u8) ([]ColumnDesc, error) {
+	c := cursor{data: payload}
+	count := try c.read_i16()
+	if count < 0 {
+		return nil, protocol_error("negative column count")
+	}
+	cols := make([]ColumnDesc, 0, i64(count))
+	for i := 0; i < i64(count); i++ {
+		name := try c.read_cstring()
+		table_oid := try c.read_u32()
+		attr_num := try c.read_i16()
+		type_oid := try c.read_u32()
+		type_size := try c.read_i16()
+		type_mod := try c.read_i32()
+		format := try c.read_i16()
+		cols = append(cols, ColumnDesc{
+			name: name,
+			table_oid: table_oid,
+			attr_num: attr_num,
+			type_oid: type_oid,
+			type_size: type_size,
+			type_mod: type_mod,
+			format: format,
+		})
+	}
+	return cols, nil
+}
+
+fn parse_param_description(payload []u8) ([]u32, error) {
+	c := cursor{data: payload}
+	count := try c.read_i16()
+	if count < 0 {
+		return nil, protocol_error("negative parameter count")
+	}
+	oids := make([]u32, 0, i64(count))
+	for i := 0; i < i64(count); i++ {
+		oids = append(oids, try c.read_u32())
+	}
+	return oids, nil
+}
+
+type data_field struct {
+	data    []u8
+	is_null bool
+}
+
+fn parse_data_row(payload []u8) ([]data_field, error) {
+	c := cursor{data: payload}
+	count := try c.read_i16()
+	if count < 0 {
+		return nil, protocol_error("negative data row column count")
+	}
+	fields := make([]data_field, 0, i64(count))
+	for i := 0; i < i64(count); i++ {
+		length := try c.read_i32()
+		if length == -1 {
+			fields = append(fields, data_field{is_null: true})
+		} else if length < -1 {
+			return nil, protocol_error("invalid data row field length")
+		} else {
+			data := try c.read_bytes(i64(length))
+			fields = append(fields, data_field{data: data})
+		}
+	}
+	return fields, nil
+}
+
+fn parse_command_tag(raw str) CommandTag {
+	trimmed := strings.trim_space(raw)
+	if trimmed == "" {
+		return CommandTag{}
+	}
+	idx := strings.last_index_byte(trimmed, ' ')
+	if idx < 0 {
+		return CommandTag{command: trimmed}
+	}
+	last := trimmed[idx + 1:]
+	n, err := strconv.parse_i64(last, 10)
+	if err != nil {
+		return CommandTag{command: trimmed}
+	}
+	cmd := trimmed[:idx]
+	// "INSERT oid rows" -> command is "INSERT".
+	if strings.has_prefix(cmd, "INSERT ") {
+		cmd = "INSERT"
+	}
+	return CommandTag{command: cmd, rows_affected: n}
+}
+
+fn parse_param_status(payload []u8) (str, str, error) {
+	c := cursor{data: payload}
+	k := try c.read_cstring()
+	v := try c.read_cstring()
+	return k, v, nil
+}
+
+fn parse_backend_key(payload []u8) (i32, i32, error) {
+	c := cursor{data: payload}
+	pid := try c.read_i32()
+	key := try c.read_i32()
+	return pid, key, nil
+}

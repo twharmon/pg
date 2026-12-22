@@ -1,0 +1,968 @@
+// Parameter encoding and column decoding.
+
+import (
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const pg_epoch_unix_sec i64 = 946684800 // 2000-01-01T00:00:00Z
+const i64_max_u64 u64 = 9223372036854775807
+
+const format_text i16 = 0
+const format_binary i16 = 1
+
+fn copy_bytes(src []u8) []u8 {
+	if src == nil {
+		return nil
+	}
+	out := make([]u8, len(src))
+	_ = copy(out, src)
+	return out
+}
+
+fn encode_value(v Value) (encoded_param, error) {
+	switch v {
+	case .null:
+		return encoded_param{is_null: true}, nil
+	case .bool(b):
+		if b {
+			return encoded_param{data: []u8("t"), oid: oid_bool, format: format_text}, nil
+		}
+		return encoded_param{data: []u8("f"), oid: oid_bool, format: format_text}, nil
+	case .int(n):
+		return encoded_param{data: []u8(strconv.format_i64(n, 10)), oid: oid_int8, format: format_text}, nil
+	case .float(f):
+		return encoded_param{data: []u8(strconv.format_f64(f, 'g', -1)), oid: oid_float8, format: format_text}, nil
+	case .text(s):
+		return encoded_param{data: []u8(s), oid: 0, format: format_text}, nil
+	case .bytes(b):
+		if b == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encoded_param{data: b, oid: oid_bytea, format: format_binary}, nil
+	case .timestamp(t):
+		return encoded_param{data: []u8(t.string()), oid: oid_timestamptz, format: format_text}, nil
+	case .json(b):
+		if b == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		// Text format works identically for both `json` and `jsonb` columns.
+		return encoded_param{data: b, oid: 0, format: format_text}, nil
+	case .uuid(u):
+		return encoded_param{data: copy_bytes(u[:]), oid: oid_uuid, format: format_binary}, nil
+	}
+	return encoded_param{}, errors.new("pg: unsupported parameter value")
+}
+
+// Converts a typed value to a dynamic `Value` for `Option<T>.encode_pg`.
+fn to_value<T>(v T) (Value, error) {
+	comptime if implements<T, Encoder>() {
+		return v.encode_pg()
+	} else comptime if is_same<T, Value>() {
+		return v, nil
+	} else comptime if is_same<T, time.Time>() {
+		return .timestamp(v), nil
+	} else comptime if is_same<T, []u8>() {
+		if v == nil {
+			return .null, nil
+		}
+		return .bytes(v), nil
+	} else comptime if is_same<T, [16]u8>() {
+		return .uuid(v), nil
+	} else comptime if is_bool<T>() {
+		return .bool(v), nil
+	} else comptime if is_signed<T>() {
+		return .int(i64(v)), nil
+	} else comptime if is_unsigned<T>() {
+		u := u64(v)
+		if u > i64_max_u64 {
+			return .text(strconv.format_u64(u, 10)), nil
+		}
+		return .int(i64(u)), nil
+	} else comptime if is_float<T>() {
+		return .float(f64(v)), nil
+	} else comptime if is_string<T>() {
+		return .text(v), nil
+	} else comptime if is_ptr<T>() {
+		if v == nil {
+			return .null, nil
+		}
+		return to_value<elem_of<T>>(*v)
+	} else {
+		return .null, errors.new("pg: unsupported parameter type in Option")
+	}
+}
+
+fn encode_param(arg any) (encoded_param, error) {
+	switch type v := arg {
+	case nil:
+		return encoded_param{is_null: true}, nil
+	case Encoder:
+		pv := try v.encode_pg()
+		return encode_value(pv)
+	case Value:
+		return encode_value(v)
+	case bool:
+		return encode_value(.bool(v))
+	case i8:
+		return encoded_param{data: []u8(strconv.format_i64(i64(v), 10)), oid: oid_int2, format: format_text}, nil
+	case i16:
+		return encoded_param{data: []u8(strconv.format_i64(i64(v), 10)), oid: oid_int2, format: format_text}, nil
+	case i32:
+		return encoded_param{data: []u8(strconv.format_i64(i64(v), 10)), oid: oid_int4, format: format_text}, nil
+	case i64:
+		return encoded_param{data: []u8(strconv.format_i64(v, 10)), oid: oid_int8, format: format_text}, nil
+	case u8:
+		return encoded_param{data: []u8(strconv.format_u64(u64(v), 10)), oid: oid_int2, format: format_text}, nil
+	case u16:
+		return encoded_param{data: []u8(strconv.format_u64(u64(v), 10)), oid: oid_int4, format: format_text}, nil
+	case u32:
+		return encoded_param{data: []u8(strconv.format_u64(u64(v), 10)), oid: oid_int8, format: format_text}, nil
+	case u64:
+		oid := oid_int8
+		if v > i64_max_u64 {
+			oid = 0
+		}
+		return encoded_param{data: []u8(strconv.format_u64(v, 10)), oid: oid, format: format_text}, nil
+	case f32:
+		return encoded_param{data: []u8(strconv.format_f64(f64(v), 'g', 9)), oid: oid_float4, format: format_text}, nil
+	case f64:
+		return encoded_param{data: []u8(strconv.format_f64(v, 'g', -1)), oid: oid_float8, format: format_text}, nil
+	case str:
+		return encode_value(.text(v))
+	case []u8:
+		return encode_value(.bytes(v))
+	case [16]u8:
+		return encode_value(.uuid(v))
+	case time.Time:
+		return encode_value(.timestamp(v))
+	case *bool:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *i8:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *i16:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *i32:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *i64:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *u8:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *u16:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *u32:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *u64:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *f32:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *f64:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *str:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *[]u8:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *[16]u8:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *time.Time:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_param(*v)
+	case *Value:
+		if v == nil {
+			return encoded_param{is_null: true}, nil
+		}
+		return encode_value(*v)
+	default:
+		return encoded_param{}, errors.new("pg: unsupported parameter type")
+	}
+}
+
+fn encode_params(args []any) ([]encoded_param, []u32, error) {
+	if len(args) == 0 {
+		return nil, nil, nil
+	}
+	params := make([]encoded_param, 0, len(args))
+	oids := make([]u32, 0, len(args))
+	for _, arg := range args {
+		p := try encode_param(arg)
+		params = append(params, p)
+		oids = append(oids, p.oid)
+	}
+	return params, oids, nil
+}
+
+// Decoding helpers.
+
+fn parse_pg_bool(s str) (bool, error) {
+	switch s {
+	case "t", "true", "TRUE", "1", "yes", "on":
+		return true, nil
+	case "f", "false", "FALSE", "0", "no", "off":
+		return false, nil
+	default:
+		return false, errors.new("pg: invalid boolean value: " + s)
+	}
+}
+
+fn decode_bytea_text(s str) ([]u8, error) {
+	if strings.has_prefix(s, "\\x") {
+		return hex.decode_string(s[2:])
+	}
+	// Legacy escape format fallback.
+	out := make([]u8, 0, len(s))
+	i := 0
+	for i < len(s) {
+		if s[i] == '\\' {
+			if i + 1 >= len(s) {
+				return nil, errors.new("pg: malformed bytea escape")
+			}
+			if s[i + 1] == '\\' {
+				out = append(out, '\\')
+				i += 2
+				continue
+			}
+			if i + 3 < len(s) && s[i + 1] >= '0' && s[i + 1] <= '3' &&
+				s[i + 2] >= '0' && s[i + 2] <= '7' &&
+				s[i + 3] >= '0' && s[i + 3] <= '7' {
+				b := (s[i + 1] - '0') * 64 + (s[i + 2] - '0') * 8 + (s[i + 3] - '0')
+				out = append(out, b)
+				i += 4
+				continue
+			}
+			return nil, errors.new("pg: malformed bytea escape")
+		}
+		out = append(out, s[i])
+		i++
+	}
+	return out, nil
+}
+
+fn parse_uuid(s str) ([16]u8, error) {
+	var out [16]u8
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return out, errors.new("pg: invalid uuid: " + s)
+	}
+	compact := s[:8] + s[9:13] + s[14:18] + s[19:23] + s[24:36]
+	raw := try hex.decode_string(compact)
+	if len(raw) != 16 {
+		return out, errors.new("pg: invalid uuid: " + s)
+	}
+	_ = copy(out[:], raw)
+	return out, nil
+}
+
+fn is_digit(c u8) bool {
+	return c >= '0' && c <= '9'
+}
+
+fn parse_2_digits(s str, pos i64) (i64, error) {
+	if pos + 2 > len(s) || !is_digit(s[pos]) || !is_digit(s[pos + 1]) {
+		return 0, errors.new("pg: invalid timestamp: " + s)
+	}
+	return i64(s[pos] - '0') * 10 + i64(s[pos + 1] - '0'), nil
+}
+
+// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year i64, month i64, day i64) i64 {
+	y := year
+	if month <= 2 {
+		y -= 1
+	}
+	var era i64
+	if y >= 0 {
+		era = y / 400
+	} else {
+		era = (y - 399) / 400
+	}
+	yoe := y - era * 400
+	var mp i64
+	if month > 2 {
+		mp = month - 3
+	} else {
+		mp = month + 9
+	}
+	doy := (153 * mp + 2) / 5 + day - 1
+	doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+	return era * 146097 + doe - 719468
+}
+
+fn parse_pg_timestamp(s str) (time.Time, error) {
+	if len(s) < 10 {
+		return time.Time{}, errors.new("pg: invalid timestamp: " + s)
+	}
+	dash1 := strings.index_byte(s, '-')
+	if dash1 < 4 {
+		return time.Time{}, errors.new("pg: invalid timestamp: " + s)
+	}
+	year, yerr := strconv.parse_i64(s[:dash1], 10)
+	if yerr != nil {
+		return time.Time{}, errors.new("pg: invalid timestamp: " + s)
+	}
+	pos := dash1 + 1
+	month := try parse_2_digits(s, pos)
+	pos += 2
+	if pos >= len(s) || s[pos] != '-' {
+		return time.Time{}, errors.new("pg: invalid timestamp: " + s)
+	}
+	pos++
+	day := try parse_2_digits(s, pos)
+	pos += 2
+
+	if month < 1 || month > 12 || day < 1 || day > 31 {
+		return time.Time{}, errors.new("pg: invalid timestamp: " + s)
+	}
+
+	var hour i64
+	var minute i64
+	var second i64
+	var nsec i64
+	var offset_sec i64
+
+	if pos < len(s) {
+		if s[pos] != ' ' && s[pos] != 'T' {
+			return time.Time{}, errors.new("pg: invalid timestamp: " + s)
+		}
+		pos++
+		hour = try parse_2_digits(s, pos)
+		pos += 2
+		if pos >= len(s) || s[pos] != ':' {
+			return time.Time{}, errors.new("pg: invalid timestamp: " + s)
+		}
+		pos++
+		minute = try parse_2_digits(s, pos)
+		pos += 2
+		if pos >= len(s) || s[pos] != ':' {
+			return time.Time{}, errors.new("pg: invalid timestamp: " + s)
+		}
+		pos++
+		second = try parse_2_digits(s, pos)
+		pos += 2
+
+		if hour > 23 || minute > 59 || second > 60 {
+			return time.Time{}, errors.new("pg: invalid timestamp: " + s)
+		}
+
+		// Optional fractional seconds.
+		if pos < len(s) && s[pos] == '.' {
+			pos++
+			scale := i64(100000000)
+			digits := 0
+			for pos < len(s) && is_digit(s[pos]) {
+				if scale > 0 {
+					nsec += i64(s[pos] - '0') * scale
+					scale /= 10
+				}
+				digits++
+				pos++
+			}
+			if digits == 0 {
+				return time.Time{}, errors.new("pg: invalid timestamp: " + s)
+			}
+		}
+
+		// Optional timezone offset: Z, +HH, +HH:MM, +HH:MM:SS, or negative.
+		if pos < len(s) {
+			tz := s[pos]
+			if tz == 'Z' || tz == 'z' {
+				pos++
+			} else if tz == '+' || tz == '-' {
+				sign := i64(1)
+				if tz == '-' {
+					sign = -1
+				}
+				pos++
+				tz_h := try parse_2_digits(s, pos)
+				pos += 2
+				var tz_m i64
+				var tz_s i64
+				if pos < len(s) && s[pos] == ':' {
+					pos++
+					tz_m = try parse_2_digits(s, pos)
+					pos += 2
+					if pos < len(s) && s[pos] == ':' {
+						pos++
+						tz_s = try parse_2_digits(s, pos)
+						pos += 2
+					}
+				}
+				offset_sec = sign * (tz_h * 3600 + tz_m * 60 + tz_s)
+			}
+		}
+		if pos != len(s) {
+			return time.Time{}, errors.new("pg: invalid timestamp: " + s)
+		}
+	}
+
+	days := days_from_civil(year, month, day)
+	wall_sec := days * 86400 + hour * 3600 + minute * 60 + second - offset_sec
+	return time.unix(wall_sec, nsec), nil
+}
+
+fn decode_pg_value(data []u8, is_null bool, col ColumnDesc) (Value, error) {
+	if is_null {
+		return .null, nil
+	}
+	if col.format == format_binary {
+		return decode_binary_value(data, col.type_oid)
+	}
+	return decode_text_value(data, col.type_oid)
+}
+
+fn decode_binary_value(data []u8, oid u32) (Value, error) {
+	switch oid {
+	case oid_bool:
+		if len(data) != 1 {
+			return .null, protocol_error("invalid binary bool length")
+		}
+		return .bool(data[0] != 0), nil
+	case oid_int2:
+		if len(data) != 2 {
+			return .null, protocol_error("invalid binary int2 length")
+		}
+		return .int(i64(i16(binary.big_endian().u16(data)))), nil
+	case oid_int4:
+		if len(data) != 4 {
+			return .null, protocol_error("invalid binary int4 length")
+		}
+		return .int(i64(i32(binary.big_endian().u32(data)))), nil
+	case oid_oid:
+		if len(data) != 4 {
+			return .null, protocol_error("invalid binary oid length")
+		}
+		return .int(i64(binary.big_endian().u32(data))), nil
+	case oid_int8:
+		if len(data) != 8 {
+			return .null, protocol_error("invalid binary int8 length")
+		}
+		return .int(i64(binary.big_endian().u64(data))), nil
+	case oid_float4:
+		if len(data) != 4 {
+			return .null, protocol_error("invalid binary float4 length")
+		}
+		bits := binary.big_endian().u32(data)
+		return .float(f64(math.f32_from_bits(bits))), nil
+	case oid_float8:
+		if len(data) != 8 {
+			return .null, protocol_error("invalid binary float8 length")
+		}
+		bits := binary.big_endian().u64(data)
+		return .float(math.f64_from_bits(bits)), nil
+	case oid_text, oid_varchar, oid_bpchar, oid_name, oid_char:
+		return .text(str(data)), nil
+	case oid_bytea:
+		return .bytes(copy_bytes(data)), nil
+	case oid_uuid:
+		if len(data) != 16 {
+			return .null, protocol_error("invalid binary uuid length")
+		}
+		var u [16]u8
+		_ = copy(u[:], data)
+		return .uuid(u), nil
+	case oid_json:
+		return .json(copy_bytes(data)), nil
+	case oid_jsonb:
+		if len(data) < 1 || data[0] != 1 {
+			return .null, protocol_error("unsupported binary jsonb version")
+		}
+		return .json(copy_bytes(data[1:])), nil
+	case oid_timestamp, oid_timestamptz:
+		if len(data) != 8 {
+			return .null, protocol_error("invalid binary timestamp length")
+		}
+		us := i64(binary.big_endian().u64(data))
+		sec := us / 1000000 + pg_epoch_unix_sec
+		rem := us % 1000000
+		if rem < 0 {
+			sec -= 1
+			rem += 1000000
+		}
+		return .timestamp(time.unix(sec, rem * 1000)), nil
+	case oid_date:
+		if len(data) != 4 {
+			return .null, protocol_error("invalid binary date length")
+		}
+		days := i64(i32(binary.big_endian().u32(data)))
+		return .timestamp(time.unix(days * 86400 + pg_epoch_unix_sec, 0)), nil
+	default:
+		return .bytes(copy_bytes(data)), nil
+	}
+}
+
+fn decode_text_value(data []u8, oid u32) (Value, error) {
+	s := str(data)
+	switch oid {
+	case oid_bool:
+		return .bool(try parse_pg_bool(s)), nil
+	case oid_int2, oid_int4, oid_int8, oid_oid:
+		return .int(try strconv.parse_i64(s, 10)), nil
+	case oid_float4, oid_float8:
+		return .float(try strconv.parse<f64>(s)), nil
+	case oid_bytea:
+		return .bytes(try decode_bytea_text(s)), nil
+	case oid_uuid:
+		return .uuid(try parse_uuid(s)), nil
+	case oid_json, oid_jsonb:
+		return .json(copy_bytes(data)), nil
+	case oid_timestamp, oid_timestamptz, oid_date:
+		return .timestamp(try parse_pg_timestamp(s)), nil
+	default:
+		return .text(s), nil
+	}
+}
+
+// Value -> typed Go/Baf scalar conversions.
+
+fn value_to_bool(val Value) (bool, error) {
+	switch val {
+	case .bool(b):
+		return b, nil
+	case .text(s):
+		return parse_pg_bool(s)
+	case .null:
+		return false, errors.new("pg: cannot scan NULL into bool")
+	default:
+		return false, errors.new("pg: cannot convert value to bool")
+	}
+}
+
+fn value_to_i64(val Value) (i64, error) {
+	switch val {
+	case .int(n):
+		return n, nil
+	case .text(s):
+		return strconv.parse_i64(s, 10)
+	case .null:
+		return 0, errors.new("pg: cannot scan NULL into integer")
+	default:
+		return 0, errors.new("pg: cannot convert value to integer")
+	}
+}
+
+fn value_to_u64(val Value) (u64, error) {
+	switch val {
+	case .int(n):
+		if n < 0 {
+			return 0, errors.new("pg: negative integer overflows unsigned target")
+		}
+		return u64(n), nil
+	case .text(s):
+		return strconv.parse_u64(s, 10)
+	case .null:
+		return 0, errors.new("pg: cannot scan NULL into unsigned integer")
+	default:
+		return 0, errors.new("pg: cannot convert value to unsigned integer")
+	}
+}
+
+fn value_to_f64(val Value) (f64, error) {
+	switch val {
+	case .float(f):
+		return f, nil
+	case .int(n):
+		return f64(n), nil
+	case .text(s):
+		return strconv.parse<f64>(s)
+	case .null:
+		return 0.0, errors.new("pg: cannot scan NULL into float")
+	default:
+		return 0.0, errors.new("pg: cannot convert value to float")
+	}
+}
+
+fn value_to_str(val Value) (str, error) {
+	switch val {
+	case .text(s):
+		return s, nil
+	case .json(b):
+		return str(b), nil
+	case .bytes(b):
+		return str(b), nil
+	case .bool(b):
+		return strconv.format_bool(b), nil
+	case .int(n):
+		return strconv.format_i64(n, 10), nil
+	case .float(f):
+		return strconv.format_f64(f, 'g', -1), nil
+	case .timestamp(t):
+		return t.string(), nil
+	case .uuid(u):
+		return format_uuid(u), nil
+	case .null:
+		return "", errors.new("pg: cannot scan NULL into str")
+	}
+	return "", errors.new("pg: cannot convert value to str")
+}
+
+fn format_uuid(u [16]u8) str {
+	h := hex.encode_to_string(u[:])
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+fn value_to_bytes(val Value) ([]u8, error) {
+	switch val {
+	case .bytes(b):
+		return b, nil
+	case .json(b):
+		return b, nil
+	case .text(s):
+		return []u8(s), nil
+	case .uuid(u):
+		return copy_bytes(u[:]), nil
+	case .null:
+		return nil, nil
+	default:
+		return nil, errors.new("pg: cannot convert value to []u8")
+	}
+}
+
+fn value_to_uuid(val Value) ([16]u8, error) {
+	switch val {
+	case .uuid(u):
+		return u, nil
+	case .bytes(b):
+		if len(b) != 16 {
+			return [16]u8{}, errors.new("pg: invalid uuid byte length")
+		}
+		var out [16]u8
+		_ = copy(out[:], b)
+		return out, nil
+	case .text(s):
+		return parse_uuid(s)
+	case .null:
+		return [16]u8{}, errors.new("pg: cannot scan NULL into [16]u8")
+	default:
+		return [16]u8{}, errors.new("pg: cannot convert value to uuid")
+	}
+}
+
+fn value_to_time(val Value) (time.Time, error) {
+	switch val {
+	case .timestamp(t):
+		return t, nil
+	case .text(s):
+		return parse_pg_timestamp(s)
+	case .null:
+		return time.Time{}, errors.new("pg: cannot scan NULL into time.Time")
+	default:
+		return time.Time{}, errors.new("pg: cannot convert value to time.Time")
+	}
+}
+
+fn check_i_range(n i64, min i64, max i64, name str) error {
+	if n < min || n > max {
+		return errors.new("pg: value out of range for " + name)
+	}
+	return nil
+}
+
+fn check_u_range(n u64, max u64, name str) error {
+	if n > max {
+		return errors.new("pg: value out of range for " + name)
+	}
+	return nil
+}
+
+// Monomorphized value decoder used by `Option<T>.decode_pg` and `assign_nullable<T>`.
+fn assign_value<T>(dst *T, val Value) error {
+	comptime if implements<*T, Decoder>() {
+		return dst.decode_pg(val)
+	} else comptime if is_same<T, Value>() {
+		*dst = val
+		return nil
+	} else comptime if is_same<T, time.Time>() {
+		*dst = try value_to_time(val)
+		return nil
+	} else comptime if is_same<T, []u8>() {
+		*dst = try value_to_bytes(val)
+		return nil
+	} else comptime if is_same<T, [16]u8>() {
+		*dst = try value_to_uuid(val)
+		return nil
+	} else comptime if is_ptr<T>() {
+		switch val {
+		case .null:
+			*dst = nil
+			return nil
+		default:
+			p := new(elem_of<T>)
+			try assign_value(p, val)
+			*dst = p
+			return nil
+		}
+	} else comptime if is_bool<T>() {
+		*dst = try value_to_bool(val)
+		return nil
+	} else comptime if is_same<T, i8>() {
+		n := try value_to_i64(val)
+		try check_i_range(n, -128, 127, "i8")
+		*dst = i8(n)
+		return nil
+	} else comptime if is_same<T, i16>() {
+		n := try value_to_i64(val)
+		try check_i_range(n, -32768, 32767, "i16")
+		*dst = i16(n)
+		return nil
+	} else comptime if is_same<T, i32>() {
+		n := try value_to_i64(val)
+		try check_i_range(n, -2147483648, 2147483647, "i32")
+		*dst = i32(n)
+		return nil
+	} else comptime if is_same<T, i64>() {
+		*dst = try value_to_i64(val)
+		return nil
+	} else comptime if is_same<T, u8>() {
+		n := try value_to_u64(val)
+		try check_u_range(n, 255, "u8")
+		*dst = u8(n)
+		return nil
+	} else comptime if is_same<T, u16>() {
+		n := try value_to_u64(val)
+		try check_u_range(n, 65535, "u16")
+		*dst = u16(n)
+		return nil
+	} else comptime if is_same<T, u32>() {
+		n := try value_to_u64(val)
+		try check_u_range(n, 4294967295, "u32")
+		*dst = u32(n)
+		return nil
+	} else comptime if is_same<T, u64>() {
+		*dst = try value_to_u64(val)
+		return nil
+	} else comptime if is_same<T, f32>() {
+		*dst = f32(try value_to_f64(val))
+		return nil
+	} else comptime if is_same<T, f64>() {
+		*dst = try value_to_f64(val)
+		return nil
+	} else comptime if is_string<T>() {
+		*dst = try value_to_str(val)
+		return nil
+	} else {
+		return errors.new("pg: unsupported scan destination type")
+	}
+}
+
+fn assign_any(dst any, val Value) error {
+	switch type p := dst {
+	case nil:
+		return errors.new("pg: scan destination is nil")
+	case Decoder:
+		return p.decode_pg(val)
+	case *Value:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		*p = val
+		return nil
+	case *bool:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		*p = try value_to_bool(val)
+		return nil
+	case *i8:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		n := try value_to_i64(val)
+		try check_i_range(n, -128, 127, "i8")
+		*p = i8(n)
+		return nil
+	case *i16:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		n := try value_to_i64(val)
+		try check_i_range(n, -32768, 32767, "i16")
+		*p = i16(n)
+		return nil
+	case *i32:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		n := try value_to_i64(val)
+		try check_i_range(n, -2147483648, 2147483647, "i32")
+		*p = i32(n)
+		return nil
+	case *i64:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		*p = try value_to_i64(val)
+		return nil
+	case *u8:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		n := try value_to_u64(val)
+		try check_u_range(n, 255, "u8")
+		*p = u8(n)
+		return nil
+	case *u16:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		n := try value_to_u64(val)
+		try check_u_range(n, 65535, "u16")
+		*p = u16(n)
+		return nil
+	case *u32:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		n := try value_to_u64(val)
+		try check_u_range(n, 4294967295, "u32")
+		*p = u32(n)
+		return nil
+	case *u64:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		*p = try value_to_u64(val)
+		return nil
+	case *f32:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		*p = f32(try value_to_f64(val))
+		return nil
+	case *f64:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		*p = try value_to_f64(val)
+		return nil
+	case *str:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		*p = try value_to_str(val)
+		return nil
+	case *[]u8:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		*p = try value_to_bytes(val)
+		return nil
+	case *[16]u8:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		*p = try value_to_uuid(val)
+		return nil
+	case *time.Time:
+		if p == nil {
+			return errors.new("pg: scan destination pointer is nil")
+		}
+		*p = try value_to_time(val)
+		return nil
+	case **bool:
+		return assign_nullable<bool>(p, val)
+	case **i8:
+		return assign_nullable<i8>(p, val)
+	case **i16:
+		return assign_nullable<i16>(p, val)
+	case **i32:
+		return assign_nullable<i32>(p, val)
+	case **i64:
+		return assign_nullable<i64>(p, val)
+	case **u8:
+		return assign_nullable<u8>(p, val)
+	case **u16:
+		return assign_nullable<u16>(p, val)
+	case **u32:
+		return assign_nullable<u32>(p, val)
+	case **u64:
+		return assign_nullable<u64>(p, val)
+	case **f32:
+		return assign_nullable<f32>(p, val)
+	case **f64:
+		return assign_nullable<f64>(p, val)
+	case **str:
+		return assign_nullable<str>(p, val)
+	case **[]u8:
+		return assign_nullable<[]u8>(p, val)
+	case **[16]u8:
+		return assign_nullable<[16]u8>(p, val)
+	case **time.Time:
+		return assign_nullable<time.Time>(p, val)
+	default:
+		return errors.new("pg: unsupported scan destination pointer type")
+	}
+}
+
+fn assign_nullable<T>(dst **T, val Value) error {
+	if dst == nil {
+		return errors.new("pg: scan destination pointer is nil")
+	}
+	switch val {
+	case .null:
+		*dst = nil
+		return nil
+	default:
+		p := new(T)
+		try assign_value(p, val)
+		*dst = p
+		return nil
+	}
+}
+
+fn scan_fields(cols []ColumnDesc, fields []data_field, dst []any) error {
+	if len(dst) != len(fields) {
+		return errors.new("pg: scan argument count does not match column count")
+	}
+	for i := 0; i < len(dst); i++ {
+		val := try decode_pg_value(fields[i].data, fields[i].is_null, cols[i])
+		try assign_any(dst[i], val)
+	}
+	return nil
+}

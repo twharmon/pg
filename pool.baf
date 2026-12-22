@@ -1,0 +1,267 @@
+// Concurrency-safe, task-cancellation-aware PostgreSQL connection pool.
+
+import (
+	"errors"
+	"sync"
+	"task"
+	"time"
+)
+
+const default_max_conns i64 = 8
+const default_max_conn_idle_ns i64 = 5 * time.minute
+const default_max_conn_lifetime_ns i64 = 1 * time.hour
+
+// Pool manages a bounded set of PostgreSQL connections shared safely across tasks.
+pub type Pool struct {
+	conn_cfg         Config
+	max_conns        i64
+	max_conn_idle_ns i64
+	max_conn_life_ns i64
+
+	mu     sync.Mutex
+	idle   []*Conn
+	total  i64
+	closed bool
+}
+
+// open_pool creates a connection pool configured by `cfg`.
+// When `cfg.min_conns > 0`, that many connections are opened eagerly; if any
+// fails, already-opened connections are closed and the error is returned.
+pub fn open_pool(cfg PoolConfig) (*Pool, error) {
+	max_conns := cfg.max_conns
+	if max_conns == 0 {
+		max_conns = default_max_conns
+	}
+	if max_conns < 0 {
+		return nil, errors.new("pg: max_conns must be non-negative")
+	}
+	min_conns := cfg.min_conns
+	if min_conns < 0 || min_conns > max_conns {
+		return nil, errors.new("pg: min_conns must be between 0 and max_conns")
+	}
+	idle_ns := cfg.max_conn_idle.ns
+	if idle_ns == 0 {
+		idle_ns = default_max_conn_idle_ns
+	}
+	life_ns := cfg.max_conn_lifetime.ns
+	if life_ns == 0 {
+		life_ns = default_max_conn_lifetime_ns
+	}
+
+	p := &Pool{
+		conn_cfg: normalize_config(cfg.conn_config()),
+		max_conns: max_conns,
+		max_conn_idle_ns: idle_ns,
+		max_conn_life_ns: life_ns,
+	}
+
+	for i := 0; i < min_conns; i++ {
+		conn, err := connect(p.conn_cfg)
+		if err != nil {
+			_ = p.close()
+			return nil, err
+		}
+		p.idle = append(p.idle, conn)
+		p.total++
+	}
+	return p, nil
+}
+
+fn (p *Pool) is_expired(c *Conn, now i64) bool {
+	if p.max_conn_idle_ns > 0 && now - c.last_used_ns > p.max_conn_idle_ns {
+		return true
+	}
+	if p.max_conn_life_ns > 0 && now - c.created_ns > p.max_conn_life_ns {
+		return true
+	}
+	return false
+}
+
+fn (p *Pool) acquire() (*Conn, error) {
+	backoff := time.milliseconds(1)
+	max_backoff := time.milliseconds(5)
+	for {
+		try task.check_canceled()
+
+		var stale []*Conn
+		var picked *Conn
+		should_dial := false
+
+		p.mu.lock()
+		if p.closed {
+			p.mu.unlock()
+			return nil, err_closed()
+		}
+		now := time.monotonic_now()
+		for len(p.idle) > 0 && picked == nil {
+			last := len(p.idle) - 1
+			c := p.idle[last]
+			p.idle = p.idle[:last]
+			if c.closed || c.broken || c.busy || c.tx_status != tx_status_idle || p.is_expired(c, now) {
+				p.total--
+				stale = append(stale, c)
+			} else {
+				picked = c
+			}
+		}
+		if picked == nil && p.total < p.max_conns {
+			p.total++
+			should_dial = true
+		}
+		p.mu.unlock()
+
+		for _, s := range stale {
+			_ = s.close()
+		}
+		if picked != nil {
+			return picked, nil
+		}
+		if should_dial {
+			c, err := connect(p.conn_cfg)
+			if err != nil {
+				p.mu.lock()
+				p.total--
+				p.mu.unlock()
+				return nil, err
+			}
+			return c, nil
+		}
+
+		try task.sleep(backoff)
+		if backoff.ns < max_backoff.ns {
+			next := backoff.ns * 2
+			if next > max_backoff.ns {
+				next = max_backoff.ns
+			}
+			backoff = time.nanoseconds(next)
+		}
+	}
+	return nil, err_closed()
+}
+
+fn (p *Pool) release(c *Conn) void {
+	if c == nil {
+		return
+	}
+	now := time.monotonic_now()
+	c.last_used_ns = now
+
+	discard := false
+	p.mu.lock()
+	if p.closed || c.closed || c.broken || c.busy || c.tx_status != tx_status_idle || p.is_expired(c, now) {
+		p.total--
+		discard = true
+	} else {
+		p.idle = append(p.idle, c)
+	}
+	p.mu.unlock()
+
+	if discard {
+		_ = c.close()
+	}
+}
+
+// ping acquires a connection, executes `SELECT 1`, and returns it to the pool.
+pub fn (p *Pool) ping() error {
+	c := try p.acquire()
+	defer p.release(c)
+	return c.ping()
+}
+
+// exec acquires a connection, executes a SQL statement, and releases it.
+pub fn (p *Pool) exec(sql str, args ...any) (CommandTag, error) {
+	c := try p.acquire()
+	defer p.release(c)
+	return c.exec(sql, ...args)
+}
+
+// query acquires a connection and executes a SQL query.
+// The connection is returned to the pool when `rows.close()` completes or iteration ends.
+pub fn (p *Pool) query(sql str, args ...any) (*Rows, error) {
+	c := try p.acquire()
+	rows, err := c.query(sql, ...args)
+	if err != nil {
+		p.release(c)
+		return nil, err
+	}
+	if rows.done {
+		p.release(c)
+		rows.released = true
+	} else {
+		rows.on_release = p.release
+	}
+	return rows, nil
+}
+
+// begin starts a transaction on a pooled connection with server-default options.
+pub fn (p *Pool) begin() (*Tx, error) {
+	return p.begin_options(TxOptions{})
+}
+
+// begin_options starts a transaction on a pooled connection configured by `opts`.
+// The connection returns to the pool when `commit` or `rollback` is called.
+pub fn (p *Pool) begin_options(opts TxOptions) (*Tx, error) {
+	c := try p.acquire()
+	tx, err := c.begin_options(opts)
+	if err != nil {
+		p.release(c)
+		return nil, err
+	}
+	tx.on_release = p.release
+	return tx, nil
+}
+
+// with_tx executes `f` inside a pooled transaction, committing on `nil` and
+// rolling back on error.
+pub fn (p *Pool) with_tx(f fn(*Tx) error) error {
+	return p.with_tx_options(TxOptions{}, f)
+}
+
+// with_tx_options executes `f` inside a pooled transaction configured by `opts`.
+pub fn (p *Pool) with_tx_options(opts TxOptions, f fn(*Tx) error) error {
+	tx := try p.begin_options(opts)
+	err := f(tx)
+	if err != nil {
+		_ = tx.rollback()
+		return err
+	}
+	return tx.commit()
+}
+
+// stats returns a snapshot of the pool's current connection counts.
+pub fn (p *Pool) stats() PoolStats {
+	p.mu.lock()
+	idle := len(p.idle)
+	total := p.total
+	max_conns := p.max_conns
+	p.mu.unlock()
+	return PoolStats{
+		total_conns: total,
+		idle_conns: idle,
+		acquired_conns: total - idle,
+		max_conns: max_conns,
+	}
+}
+
+// close marks the pool closed and closes all idle connections.
+// In-flight connections are closed automatically when released.
+pub fn (p *Pool) close() error {
+	p.mu.lock()
+	if p.closed {
+		p.mu.unlock()
+		return nil
+	}
+	p.closed = true
+	to_close := p.idle
+	p.idle = nil
+	p.total -= len(to_close)
+	p.mu.unlock()
+
+	var first_err error
+	for _, c := range to_close {
+		if err := c.close(); err != nil && first_err == nil {
+			first_err = err
+		}
+	}
+	return first_err
+}

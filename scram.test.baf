@@ -1,0 +1,69 @@
+import (
+	"testing"
+)
+
+fn test_scram_rfc7677_vector(t *testing.T) void {
+	// Official RFC 7677 Section 3 SCRAM-SHA-256 test vector.
+	c := new_scram_client_with_nonce(
+		"user",
+		"pencil",
+		"rOprNGfwEbeRWgbNEkqO",
+		false,
+		nil,
+		false,
+		false,
+	)
+
+	first := str(c.client_first_message())
+	t.assert(first == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO", "client-first mismatch: " + first)
+
+	server_first := "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+	final_bytes, err := c.client_final_message([]u8(server_first))
+	t.assert(err == nil, "client_final_message failed")
+	final_msg := str(final_bytes)
+	expected_final := "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+	t.assert(final_msg == expected_final, "client-final mismatch: " + final_msg)
+
+	server_final := "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+	verr := c.verify_server_final([]u8(server_final))
+	t.assert(verr == nil, "verify_server_final failed")
+}
+
+fn test_scram_username_escaping(t *testing.T) void {
+	t.assert(escape_sasl_username("a=b,c") == "a=3Db=2Cc", "escape mismatch")
+	t.assert(escape_sasl_username("postgres") == "postgres", "plain username should be unchanged")
+}
+
+fn test_scram_rejects_bad_server_responses(t *testing.T) void {
+	// Nonce that doesn't extend client nonce.
+	c1 := new_scram_client_with_nonce("user", "pencil", "abc", false, nil, false, false)
+	_, err1 := c1.client_final_message([]u8("r=xyz,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"))
+	t.assert(err1 != nil, "expected nonce prefix error")
+
+	// Tampered server signature.
+	c2 := new_scram_client_with_nonce("user", "pencil", "rOprNGfwEbeRWgbNEkqO", false, nil, false, false)
+	_, err2 := c2.client_final_message([]u8("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"))
+	t.assert(err2 == nil, "unexpected client_final error")
+	verr := c2.verify_server_final([]u8("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="))
+	t.assert(verr != nil, "expected signature mismatch error")
+
+	// Server error attribute.
+	c3 := new_scram_client_with_nonce("user", "pencil", "rOprNGfwEbeRWgbNEkqO", false, nil, false, false)
+	_, _ = c3.client_final_message([]u8("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"))
+	eerr := c3.verify_server_final([]u8("e=invalid-proof"))
+	t.assert(eerr != nil, "expected server error to fail")
+}
+
+fn test_scram_plus_and_downgrade_headers(t *testing.T) void {
+	cb := []u8{1, 2, 3, 4}
+	c_plus := new_scram_client_with_nonce("u", "p", "n1", true, cb, true, true)
+	t.assert(c_plus.mechanism == mech_scram_sha256_plus, "expected -PLUS mechanism")
+	t.assert(str(c_plus.client_first_message()) == "p=tls-server-end-point,,n=u,r=n1", "unexpected -PLUS gs2 header")
+	final_plus, err := c_plus.client_final_message([]u8("r=n1ext,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=1"))
+	t.assert(err == nil, "expected -PLUS client_final success")
+	// base64("p=tls-server-end-point,," + "\x01\x02\x03\x04")
+	t.assert(len(final_plus) > 0 && str(final_plus)[:2] == "c=", "expected c= field")
+
+	c_y := new_scram_client_with_nonce("u", "p", "n1", false, nil, true, false)
+	t.assert(str(c_y.client_first_message()) == "y,,n=u,r=n1", "expected y,, gs2 header when TLS active and server lacks -PLUS")
+}

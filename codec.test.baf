@@ -1,0 +1,249 @@
+import (
+	"bytes"
+	"encoding/binary"
+	"math"
+	"testing"
+	"time"
+)
+
+type meta_doc struct {
+	pub role  str
+	pub level i64
+}
+
+type custom_tag struct {
+	pub value str
+}
+
+fn (c custom_tag) encode_pg() (Value, error) {
+	return .text("tag:" + c.value), nil
+}
+
+fn (c *custom_tag) decode_pg(val Value) error {
+	s := try value_to_str(val)
+	if len(s) >= 4 && s[:4] == "tag:" {
+		c.value = s[4:]
+		return nil
+	}
+	c.value = s
+	return nil
+}
+
+fn test_encode_params(t *testing.T) void {
+	var nil_str *str
+	var nil_bytes []u8
+	empty_bytes := make([]u8, 0)
+	high_u64 := u64(18446744073709551615)
+
+	p_nil, err := encode_param(nil)
+	t.assert(err == nil && p_nil.is_null, "nil should encode as NULL")
+
+	p_nstr, err := encode_param(nil_str)
+	t.assert(err == nil && p_nstr.is_null, "nil *str should encode as NULL")
+
+	p_nbytes, err := encode_param(nil_bytes)
+	t.assert(err == nil && p_nbytes.is_null, "nil []u8 should encode as NULL")
+
+	p_ebytes, err := encode_param(empty_bytes)
+	t.assert(err == nil && !p_ebytes.is_null && len(p_ebytes.data) == 0 && p_ebytes.format == format_binary, "empty non-nil []u8 mismatch")
+
+	p_bool, err := encode_param(true)
+	t.assert(err == nil && str(p_bool.data) == "t" && p_bool.oid == oid_bool, "bool encode mismatch")
+
+	p_i64, err := encode_param(i64(-42))
+	t.assert(err == nil && str(p_i64.data) == "-42" && p_i64.oid == oid_int8, "i64 encode mismatch")
+
+	p_u64, err := encode_param(high_u64)
+	t.assert(err == nil && p_u64.oid == 0 && str(p_u64.data) == "18446744073709551615", "high u64 should use oid 0")
+
+	p_str, err := encode_param("hello")
+	t.assert(err == nil && p_str.oid == 0 && str(p_str.data) == "hello", "str encode mismatch")
+
+	p_enc, err := encode_param(custom_tag{value: "ok"})
+	t.assert(err == nil && str(p_enc.data) == "tag:ok", "custom Encoder mismatch")
+
+	p_json, err := encode_param(JSON<meta_doc>{value: {role: "admin", level: 3}})
+	t.assert(err == nil && str(p_json.data) == "{\"role\":\"admin\",\"level\":3}", "JSON encode mismatch: " + str(p_json.data))
+}
+
+fn test_decode_text_and_binary_values(t *testing.T) void {
+	vb, err := decode_pg_value([]u8("t"), false, ColumnDesc{type_oid: oid_bool, format: format_text})
+	t.assert(err == nil, "bool text decode failed")
+	b, _ := value_to_bool(vb)
+	t.assert(b, "expected true")
+
+	vb_bin, err := decode_pg_value([]u8{1}, false, ColumnDesc{type_oid: oid_bool, format: format_binary})
+	t.assert(err == nil, "bool binary decode failed")
+	b2, _ := value_to_bool(vb_bin)
+	t.assert(b2, "expected true from binary")
+
+	i8_buf := binary.big_endian().append_u64(nil, u64(1234567890123))
+	vi, err := decode_pg_value(i8_buf, false, ColumnDesc{type_oid: oid_int8, format: format_binary})
+	t.assert(err == nil, "int8 binary decode failed")
+	n, _ := value_to_i64(vi)
+	t.assert(n == 1234567890123, "int8 mismatch")
+
+	f8_buf := binary.big_endian().append_u64(nil, math.f64_bits(3.25))
+	vf, err := decode_pg_value(f8_buf, false, ColumnDesc{type_oid: oid_float8, format: format_binary})
+	t.assert(err == nil, "float8 binary decode failed")
+	fv, _ := value_to_f64(vf)
+	t.assert(fv == 3.25, "float8 mismatch")
+
+	vbytea, err := decode_pg_value([]u8("\\xdeadbeef"), false, ColumnDesc{type_oid: oid_bytea, format: format_text})
+	t.assert(err == nil, "bytea hex decode failed")
+	raw, _ := value_to_bytes(vbytea)
+	t.assert(bytes.equal(raw, []u8{0xde, 0xad, 0xbe, 0xef}), "bytea hex mismatch")
+
+	vbytea_esc, err := decode_pg_value([]u8("a\\\\b\\000c"), false, ColumnDesc{type_oid: oid_bytea, format: format_text})
+	t.assert(err == nil, "bytea escape decode failed")
+	raw_esc, _ := value_to_bytes(vbytea_esc)
+	t.assert(bytes.equal(raw_esc, []u8{'a', '\\', 'b', 0, 'c'}), "bytea escape mismatch")
+
+	vuuid, err := decode_pg_value([]u8("550e8400-e29b-41d4-a716-446655440000"), false, ColumnDesc{type_oid: oid_uuid, format: format_text})
+	t.assert(err == nil, "uuid text decode failed")
+	u, _ := value_to_uuid(vuuid)
+	t.assert(format_uuid(u) == "550e8400-e29b-41d4-a716-446655440000", "uuid round-trip mismatch")
+
+	jsonb_bin := []u8{1, '{', '"', 'k', '"', ':', '1', '}'}
+	vj, err := decode_pg_value(jsonb_bin, false, ColumnDesc{type_oid: oid_jsonb, format: format_binary})
+	t.assert(err == nil, "jsonb binary decode failed")
+	js, _ := value_to_str(vj)
+	t.assert(js == "{\"k\":1}", "jsonb binary mismatch")
+}
+
+fn test_parse_pg_timestamp(t *testing.T) void {
+	ts1, err := parse_pg_timestamp("2026-12-21 14:30:05.123456+00")
+	t.assert(err == nil, "timestamp parse failed")
+	y, mo, d := ts1.utc_date()
+	h, mi, s := ts1.clock()
+	t.assert(y == 2026 && mo == 12 && d == 21 && h == 14 && mi == 30 && s == 5, "date/clock mismatch")
+	t.assert(ts1.unix_nano() % 1000000000 == 123456000, "fractional nsec mismatch")
+
+	ts2, err := parse_pg_timestamp("2026-12-21 09:30:05-05:00")
+	t.assert(err == nil, "timestamp with offset failed")
+	h2, mi2, s2 := ts2.clock()
+	t.assert(h2 == 14 && mi2 == 30 && s2 == 5, "timezone offset conversion mismatch")
+
+	ts3, err := parse_pg_timestamp("2026-01-02")
+	t.assert(err == nil, "date parse failed")
+	y3, m3, d3 := ts3.utc_date()
+	t.assert(y3 == 2026 && m3 == 1 && d3 == 2, "date mismatch")
+
+	// Binary timestamp: 0 microseconds since 2000-01-01T00:00:00Z.
+	zero_buf := binary.big_endian().append_u64(nil, 0)
+	vt, err := decode_pg_value(zero_buf, false, ColumnDesc{type_oid: oid_timestamptz, format: format_binary})
+	t.assert(err == nil, "binary timestamp decode failed")
+	tb, _ := value_to_time(vt)
+	t.assert(tb.unix() == pg_epoch_unix_sec, "pg epoch mismatch")
+}
+
+fn test_scan_fields(t *testing.T) void {
+	cols := []ColumnDesc{
+		{name: "user_id", type_oid: oid_int8, format: format_text},
+		{name: "name", type_oid: oid_text, format: format_text},
+		{name: "bio", type_oid: oid_text, format: format_text},
+		{name: "active", type_oid: oid_bool, format: format_text},
+		{name: "meta", type_oid: oid_jsonb, format: format_text},
+		{name: "local", type_oid: oid_text, format: format_text},
+		{name: "secret", type_oid: oid_text, format: format_text},
+	}
+	fields := []data_field{
+		{data: []u8("7")},
+		{data: []u8("alice")},
+		{is_null: true},
+		{data: []u8("t")},
+		{data: []u8("{\"role\":\"owner\",\"level\":9}")},
+		{data: []u8("should-skip")},
+		{data: []u8("should-skip-private")},
+	}
+
+	// Manual scan_fields including nullable **str, JSON<T>, and custom Decoder.
+	var id i64
+	var name str
+	var bio *str
+	var active bool
+	var meta JSON<meta_doc>
+	var local custom_tag
+	var secret str
+	serr := scan_fields(cols, fields, []any{&id, &name, &bio, &active, &meta, &local, &secret})
+	t.assert(serr == nil, "scan_fields failed")
+	t.assert(id == 7 && name == "alice" && bio == nil && active && meta.value.level == 9 && local.value == "should-skip", "scan_fields values mismatch")
+
+	// Non-pointer NULL must error.
+	var bad_str str
+	nerr := assign_any(&bad_str, .null)
+	t.assert(nerr != nil, "expected error scanning NULL into str")
+}
+
+fn test_option_enum_and_value_methods(t *testing.T) void {
+	var none_i Option<i64> = .none
+	var some_i Option<i64> = .some(42)
+	t.assert(none_i.is_none() && !none_i.is_some(), "none predicates mismatch")
+	t.assert(some_i.is_some() && !some_i.is_none(), "some predicates mismatch")
+	t.assert(none_i.unwrap_or(9) == 9, "unwrap_or on none mismatch")
+	t.assert(some_i.unwrap_or(9) == 42, "unwrap_or on some mismatch")
+	t.assert(some_i == Option<i64>.some(42) && none_i != some_i, "Option payload equality mismatch")
+	v, ok := some_i.get()
+	t.assert(ok && v == 42, "Option.get mismatch")
+
+	// Option encodes through Encoder interface.
+	p_none, err := encode_param(none_i)
+	t.assert(err == nil && p_none.is_null, "Option.none should encode as NULL")
+	p_some, err := encode_param(some_i)
+	t.assert(err == nil && !p_some.is_null && str(p_some.data) == "42" && p_some.oid == oid_int8, "Option.some(i64) encode mismatch")
+
+	var opt_json Option<JSON<meta_doc>> = .some({value: {role: "dev", level: 2}})
+	p_json, err := encode_param(opt_json)
+	t.assert(err == nil && str(p_json.data) == "{\"role\":\"dev\",\"level\":2}", "Option<JSON> encode mismatch")
+
+	// Option decodes through scan_fields / Decoder interface.
+	cols := []ColumnDesc{
+		{name: "user_id", type_oid: oid_int8, format: format_text},
+		{name: "name", type_oid: oid_text, format: format_text},
+		{name: "bio", type_oid: oid_text, format: format_text},
+		{name: "age", type_oid: oid_int8, format: format_text},
+		{name: "meta", type_oid: oid_jsonb, format: format_text},
+	}
+	fields := []data_field{
+		{data: []u8("3")},
+		{data: []u8("carol")},
+		{is_null: true},
+		{data: []u8("29")},
+		{data: []u8("{\"role\":\"eng\",\"level\":5}")},
+	}
+	var scanned_id i64
+	var scanned_name str
+	var scanned_bio Option<str> = .some("old")
+	var scanned_age Option<i64>
+	var scanned_meta Option<JSON<meta_doc>>
+	t.assert(scan_fields(cols, fields, []any{&scanned_id, &scanned_name, &scanned_bio, &scanned_age, &scanned_meta}) == nil, "scan Option failed")
+	t.assert(scanned_id == 3 && scanned_name == "carol", "scanned scalar values mismatch")
+	t.assert(scanned_bio.is_none() && scanned_age == Option<i64>.some(29), "scanned Option values mismatch")
+	m, mok := scanned_meta.get()
+	t.assert(mok && m.value.role == "eng" && m.value.level == 5, "expected scanned meta some")
+
+	// Value accessor methods.
+	t.assert(Value.null.is_null(), "Value.null.is_null mismatch")
+	vb, okb := Value.bool(true).as_bool()
+	t.assert(okb && vb, "Value.as_bool mismatch")
+	vi, oki := Value.int(17).as_i64()
+	t.assert(oki && vi == 17, "Value.as_i64 mismatch")
+	vf, okf := Value.float(2.5).as_f64()
+	t.assert(okf && vf == 2.5, "Value.as_f64 mismatch")
+	vs, oks := Value.text("hi").as_str()
+	t.assert(oks && vs == "hi", "Value.as_str mismatch")
+	_, bad := Value.text("hi").as_i64()
+	t.assert(!bad, "Value.text.as_i64 should fail")
+	t.assert((Value.null.as_str() or "fallback") == "fallback", "Value.as_str or fallback mismatch")
+	vraw, okr := Value.bytes([]u8{1, 2}).as_bytes()
+	t.assert(okr && len(vraw) == 2 && vraw[1] == 2, "Value.as_bytes mismatch")
+	vj, okj := Value.json([]u8("{}")).as_json()
+	t.assert(okj && str(vj) == "{}", "Value.as_json mismatch")
+	var uid [16]u8
+	uid[0] = 0x55
+	vu, oku := Value.uuid(uid).as_uuid()
+	t.assert(oku && vu[0] == 0x55, "Value.as_uuid mismatch")
+	now := time.unix(1700000000, 0)
+	vt, okt := Value.timestamp(now).as_time()
+	t.assert(okt && vt.unix() == 1700000000, "Value.as_time mismatch")
+}

@@ -1,0 +1,87 @@
+//! PostgreSQL error types and sentinel errors.
+
+import (
+	"errors"
+	"strings"
+)
+
+type closed_error struct {}
+
+// Returns "pg: connection or pool is closed".
+pub fn (e *closed_error) error() str {
+	return "pg: connection or pool is closed"
+}
+
+var closed_singleton closed_error
+
+// err_closed returns the sentinel error produced when using a closed connection,
+// pool, or prepared statement. Test for it with `errors.is(err, pg.err_closed())`.
+pub fn err_closed() error {
+	return &closed_singleton
+}
+
+// Error represents a PostgreSQL ErrorResponse message returned by the server.
+// Inspect it with `errors.as<*pg.Error>(err)`.
+pub type Error struct {
+	// Localized severity (e.g. "ERROR", "FATAL", "PANIC").
+	pub severity           str
+	// Non-localized severity (always English in PostgreSQL 9.6+).
+	pub severity_localized str
+	// Five-character SQLSTATE code (e.g. "23505" for unique_violation).
+	pub code               str
+	// Primary human-readable error message.
+	pub message            str
+	// Optional secondary detail message.
+	pub detail             str
+	// Optional suggestion for how to resolve the error.
+	pub hint               str
+	// Optional decimal cursor position in the original query string.
+	pub position           str
+	// Optional decimal cursor position in an internally generated query.
+	pub internal_position  str
+	// Optional text of a failed internally generated query.
+	pub internal_query     str
+	// Optional execution context where the error occurred.
+	pub where              str
+	// Optional schema name associated with the error.
+	pub schema             str
+	// Optional table name associated with the error.
+	pub table              str
+	// Optional column name associated with the error.
+	pub column             str
+	// Optional data type name associated with the error.
+	pub data_type          str
+	// Optional constraint name associated with the error.
+	pub constraint         str
+	// Optional source file name inside PostgreSQL.
+	pub file               str
+	// Optional source line number inside PostgreSQL.
+	pub line               str
+	// Optional source routine name inside PostgreSQL.
+	pub routine            str
+}
+
+// Formats the PostgreSQL server error with severity, message, and SQLSTATE code.
+pub fn (e *Error) error() str {
+	var b strings.Builder
+	_, _ = b.write_string("pg: ")
+	sev := e.severity
+	if sev == "" {
+		sev = e.severity_localized
+	}
+	if sev != "" {
+		_, _ = b.write_string(sev)
+		_, _ = b.write_string(": ")
+	}
+	_, _ = b.write_string(e.message)
+	if e.code != "" {
+		_, _ = b.write_string(" (SQLSTATE ")
+		_, _ = b.write_string(e.code)
+		_ = b.write_byte(')')
+	}
+	return b.string()
+}
+
+fn protocol_error(msg str) error {
+	return errors.new("pg: protocol error: " + msg)
+}

@@ -1,0 +1,254 @@
+// SCRAM-SHA-256 and SCRAM-SHA-256-PLUS client authentication (RFC 5802 / 7677 / 5929).
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/base64"
+	"errors"
+	"strconv"
+	"strings"
+)
+
+const scram_nonce_bytes i64 = 18
+const scram_max_iterations i64 = 10000000
+
+const mech_scram_sha256 str = "SCRAM-SHA-256"
+const mech_scram_sha256_plus str = "SCRAM-SHA-256-PLUS"
+
+type scram_client struct {
+	mechanism         str
+	gs2_header        str
+	client_nonce      str
+	client_first_bare str
+	cb_data           []u8
+	password          str
+	server_sig        []u8
+}
+
+// Computes the RFC 5929 `tls-server-end-point` channel binding digest for a
+// server certificate. Returns (digest, true) for supported classic signature
+// algorithms, or (nil, false) when the client should fall back to SCRAM-SHA-256.
+fn tls_server_end_point(cert *x509.Certificate) ([]u8, bool) {
+	if cert == nil || len(cert.raw) == 0 {
+		return nil, false
+	}
+	oid := cert.signature_algorithm.oid
+	switch oid {
+	case "1.2.840.113549.1.1.4", // md5WithRSAEncryption -> SHA-256 per RFC 5929
+		"1.2.840.113549.1.1.5", // sha1WithRSAEncryption -> SHA-256 per RFC 5929
+		"1.2.840.113549.1.1.11", // sha256WithRSAEncryption
+		"1.2.840.10045.4.1", // ecdsa-with-SHA1 -> SHA-256 per RFC 5929
+		"1.2.840.10045.4.3.2": // ecdsa-with-SHA256
+		sum := sha256.sum256(cert.raw)
+		out := make([]u8, sha256.size)
+		_ = copy(out, sum[:])
+		return out, true
+	case "1.2.840.113549.1.1.12", // sha384WithRSAEncryption
+		"1.2.840.10045.4.3.3": // ecdsa-with-SHA384
+		sum := sha512.sum384(cert.raw)
+		out := make([]u8, sha512.size384)
+		_ = copy(out, sum[:])
+		return out, true
+	case "1.2.840.113549.1.1.13", // sha512WithRSAEncryption
+		"1.2.840.10045.4.3.4": // ecdsa-with-SHA512
+		sum := sha512.sum512(cert.raw)
+		out := make([]u8, sha512.size)
+		_ = copy(out, sum[:])
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+fn escape_sasl_username(user str) str {
+	var b strings.Builder
+	for i := 0; i < len(user); i++ {
+		c := user[i]
+		if c == '=' {
+			_, _ = b.write_string("=3D")
+		} else if c == ',' {
+			_, _ = b.write_string("=2C")
+		} else {
+			_ = b.write_byte(c)
+		}
+	}
+	return b.string()
+}
+
+fn generate_scram_nonce() (str, error) {
+	raw := make([]u8, scram_nonce_bytes)
+	try rand.fill(raw)
+	return base64.standard.encode_to_string(raw), nil
+}
+
+fn new_scram_client(user str, password str, use_plus bool, cb_data []u8, tls_active bool, server_offered_plus bool) (*scram_client, error) {
+	nonce := try generate_scram_nonce()
+	return new_scram_client_with_nonce(user, password, nonce, use_plus, cb_data, tls_active, server_offered_plus), nil
+}
+
+fn new_scram_client_with_nonce(user str, password str, nonce str, use_plus bool, cb_data []u8, tls_active bool, server_offered_plus bool) *scram_client {
+	mech := mech_scram_sha256
+	gs2 := "n,,"
+	if use_plus {
+		mech = mech_scram_sha256_plus
+		gs2 = "p=tls-server-end-point,,"
+	} else if tls_active && !server_offered_plus {
+		gs2 = "y,,"
+	}
+	bare := "n=" + escape_sasl_username(user) + ",r=" + nonce
+	return &scram_client{
+		mechanism: mech,
+		gs2_header: gs2,
+		client_nonce: nonce,
+		client_first_bare: bare,
+		cb_data: cb_data,
+		password: password,
+	}
+}
+
+fn (s *scram_client) client_first_message() []u8 {
+	return []u8(s.gs2_header + s.client_first_bare)
+}
+
+fn parse_scram_attrs(msg str) (map[str]str, error) {
+	attrs := make(map[str]str)
+	if msg == "" {
+		return attrs, errors.new("pg: scram: empty server message")
+	}
+	parts := strings.split(msg, ",")
+	for _, part := range parts {
+		if len(part) < 2 || part[1] != '=' {
+			return nil, errors.new("pg: scram: malformed attribute")
+		}
+		k := part[:1]
+		if _, exists := attrs[k]; exists {
+			return nil, errors.new("pg: scram: duplicate attribute " + k)
+		}
+		attrs[k] = part[2:]
+	}
+	return attrs, nil
+}
+
+// PBKDF2-HMAC-SHA256 (RFC 5802 Hi function).
+fn scram_hi(password []u8, salt []u8, iterations i64) []u8 {
+	salt_block := make([]u8, len(salt) + 4)
+	_ = copy(salt_block, salt)
+	salt_block[len(salt)] = 0
+	salt_block[len(salt) + 1] = 0
+	salt_block[len(salt) + 2] = 0
+	salt_block[len(salt) + 3] = 1
+
+	u := hmac.sum(sha256.new, password, salt_block)
+	subtle.clear(salt_block)
+
+	out := make([]u8, len(u))
+	_ = copy(out, u)
+
+	for i := 2; i <= iterations; i++ {
+		next := hmac.sum(sha256.new, password, u)
+		subtle.clear(u)
+		u = next
+		for j := 0; j < len(out); j++ {
+			out[j] = out[j] ^ u[j]
+		}
+	}
+	subtle.clear(u)
+	return out
+}
+
+fn (s *scram_client) client_final_message(server_first_raw []u8) ([]u8, error) {
+	server_first := str(server_first_raw)
+	attrs := try parse_scram_attrs(server_first)
+
+	server_nonce, ok_r := attrs["r"]
+	if !ok_r || !strings.has_prefix(server_nonce, s.client_nonce) || len(server_nonce) <= len(s.client_nonce) {
+		return nil, errors.new("pg: scram: invalid server nonce")
+	}
+	salt_b64, ok_s := attrs["s"]
+	if !ok_s || salt_b64 == "" {
+		return nil, errors.new("pg: scram: missing salt")
+	}
+	salt, salt_err := base64.standard.decode_string(salt_b64)
+	if salt_err != nil || len(salt) == 0 {
+		return nil, errors.new("pg: scram: invalid salt")
+	}
+	iter_str, ok_i := attrs["i"]
+	if !ok_i {
+		return nil, errors.new("pg: scram: missing iteration count")
+	}
+	iters, iter_err := strconv.parse_i64(iter_str, 10)
+	if iter_err != nil || iters < 1 || iters > scram_max_iterations {
+		return nil, errors.new("pg: scram: invalid iteration count")
+	}
+
+	cbind_len := len(s.gs2_header)
+	if s.mechanism == mech_scram_sha256_plus {
+		cbind_len += len(s.cb_data)
+	}
+	cbind := make([]u8, 0, cbind_len)
+	cbind = append(cbind, ...s.gs2_header)
+	if s.mechanism == mech_scram_sha256_plus {
+		cbind = append(cbind, ...s.cb_data)
+	}
+	cbind_b64 := base64.standard.encode_to_string(cbind)
+
+	final_without_proof := "c=" + cbind_b64 + ",r=" + server_nonce
+	auth_message := []u8(s.client_first_bare + "," + server_first + "," + final_without_proof)
+
+	pw_bytes := []u8(s.password)
+	salted_pw := scram_hi(pw_bytes, salt, iters)
+	subtle.clear(pw_bytes)
+	defer subtle.clear(salted_pw)
+
+	client_key := hmac.sum(sha256.new, salted_pw, []u8("Client Key"))
+	defer subtle.clear(client_key)
+
+	stored_sum := sha256.sum256(client_key)
+	client_sig := hmac.sum(sha256.new, stored_sum[:], auth_message)
+	defer subtle.clear(client_sig)
+
+	proof := make([]u8, len(client_key))
+	defer subtle.clear(proof)
+	_ = subtle.xor_bytes(proof, client_key, client_sig)
+
+	server_key := hmac.sum(sha256.new, salted_pw, []u8("Server Key"))
+	defer subtle.clear(server_key)
+	s.server_sig = hmac.sum(sha256.new, server_key, auth_message)
+
+	// Drop retained password copy from the client state once proof is computed.
+	s.password = ""
+
+	proof_b64 := base64.standard.encode_to_string(proof)
+	return []u8(final_without_proof + ",p=" + proof_b64), nil
+}
+
+fn (s *scram_client) clear_server_sig() void {
+	if len(s.server_sig) > 0 {
+		subtle.clear(s.server_sig)
+		s.server_sig = nil
+	}
+}
+
+fn (s *scram_client) verify_server_final(server_final_raw []u8) error {
+	defer s.clear_server_sig()
+	attrs := try parse_scram_attrs(str(server_final_raw))
+	if err_msg, has_err := attrs["e"]; has_err {
+		return errors.new("pg: scram authentication failed: " + err_msg)
+	}
+	v_b64, ok_v := attrs["v"]
+	if !ok_v {
+		return errors.new("pg: scram: missing server signature")
+	}
+	got, dec_err := base64.standard.decode_string(v_b64)
+	if dec_err != nil {
+		return errors.new("pg: scram: invalid server signature encoding")
+	}
+	if len(s.server_sig) == 0 || subtle.constant_time_compare(got, s.server_sig) != 1 {
+		return errors.new("pg: scram: server signature mismatch")
+	}
+	return nil
+}

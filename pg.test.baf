@@ -1,0 +1,1109 @@
+import (
+	"crypto/ecdsa"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/tls"
+	"strconv"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+// Mock PostgreSQL v3 server for self-contained end-to-end tests.
+
+type mock_auth enum {
+	trust
+	cleartext
+	scram
+	md5
+}
+
+type mock_server struct {
+	listener   net.Listener
+	auth       mock_auth
+	password   str
+	reject_ssl bool
+	tls_cfg    *tls.Config
+	tls_cb     []u8
+	offer_plus bool
+	delay_ms   i64
+
+	mu              sync.Mutex
+	conns           i64
+	last_sql        str
+	last_scram_mech str
+	seen_tx_sqls    []str
+	cancel_seen     bool
+	notices_sent    i64
+}
+
+fn start_mock_server(auth mock_auth, password str, reject_ssl bool) (*mock_server, i64, error) {
+	ln := try net.listen("tcp", "127.0.0.1:0")
+	ms := &mock_server{
+		listener: ln,
+		auth: auth,
+		password: password,
+		reject_ssl: reject_ssl,
+	}
+	return ms, ln.addr().port, nil
+}
+
+fn (ms *mock_server) serve_one() error {
+	conn := try ms.listener.accept()
+	return ms.handle_conn(conn)
+}
+
+fn (ms *mock_server) serve_n(count i64) error {
+	return task.scope((s task.Scope) error => {
+		for i := 0; i < count; i++ {
+			conn := try ms.listener.accept()
+			s.spawn(() error => {
+				return ms.handle_conn(conn)
+			})
+		}
+		return nil
+	})
+}
+
+fn (ms *mock_server) close() void {
+	_ = ms.listener.close()
+}
+
+fn mock_read_startup(r *wire_reader) (u32, map[str]str, i32, i32, error) {
+	var len_buf [4]u8
+	_, err := io.read_full(r.r, len_buf[:])
+	if err != nil {
+		return 0, nil, 0, 0, err
+	}
+	msg_len := i64(binary.big_endian().u32(len_buf[:]))
+	if msg_len < 8 || msg_len > 65536 {
+		return 0, nil, 0, 0, errors.new("mock: bad startup len")
+	}
+	payload := make([]u8, msg_len - 4)
+	_, err = io.read_full(r.r, payload)
+	if err != nil {
+		return 0, nil, 0, 0, err
+	}
+	cur := cursor{data: payload}
+	code := try cur.read_u32()
+	if code == ssl_request_code {
+		return code, nil, 0, 0, nil
+	}
+	if code == cancel_request_code {
+		pid := try cur.read_i32()
+		key := try cur.read_i32()
+		return code, nil, pid, key, nil
+	}
+	params := make(map[str]str)
+	for cur.remaining() > 0 {
+		k := try cur.read_cstring()
+		if k == "" {
+			break
+		}
+		v := try cur.read_cstring()
+		params[k] = v
+	}
+	return code, params, 0, 0, nil
+}
+
+fn mock_send_auth_int(conn net.Conn, subcode i32) error {
+	var b msg_buf
+	start := b.start_msg(be_auth)
+	b.write_i32(subcode)
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn mock_send_auth_sasl(conn net.Conn, mechs []str) error {
+	var b msg_buf
+	start := b.start_msg(be_auth)
+	b.write_i32(auth_sasl)
+	for _, m := range mechs {
+		_ = b.write_cstring(m)
+	}
+	b.write_u8(0)
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn mock_send_sasl_data(conn net.Conn, subcode i32, data []u8) error {
+	var b msg_buf
+	start := b.start_msg(be_auth)
+	b.write_i32(subcode)
+	b.write_bytes(data)
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn mock_send_ready(conn net.Conn, status u8) error {
+	var b msg_buf
+	start := b.start_msg(be_ready)
+	b.write_u8(status)
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn mock_send_error(conn net.Conn, code str, message str, constraint str, detail str) error {
+	var b msg_buf
+	start := b.start_msg(be_error)
+	b.write_u8('S')
+	_ = b.write_cstring("ERROR")
+	b.write_u8('V')
+	_ = b.write_cstring("ERROR")
+	b.write_u8('C')
+	_ = b.write_cstring(code)
+	b.write_u8('M')
+	_ = b.write_cstring(message)
+	if constraint != "" {
+		b.write_u8('n')
+		_ = b.write_cstring(constraint)
+	}
+	if detail != "" {
+		b.write_u8('D')
+		_ = b.write_cstring(detail)
+	}
+	b.write_u8(0)
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn mock_send_notice(conn net.Conn, msg str) error {
+	var b msg_buf
+	start := b.start_msg(be_notice)
+	b.write_u8('S')
+	_ = b.write_cstring("NOTICE")
+	b.write_u8('M')
+	_ = b.write_cstring(msg)
+	b.write_u8(0)
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn mock_send_param_status(conn net.Conn, k str, v str) error {
+	var b msg_buf
+	start := b.start_msg(be_param_status)
+	_ = b.write_cstring(k)
+	_ = b.write_cstring(v)
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn mock_send_backend_key(conn net.Conn, pid i32, key i32) error {
+	var b msg_buf
+	start := b.start_msg(be_backend_key)
+	b.write_i32(pid)
+	b.write_i32(key)
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn mock_send_row_desc_users(conn net.Conn) error {
+	var b msg_buf
+	start := b.start_msg(be_row_desc)
+	b.write_i16(3)
+	// user_id int8
+	_ = b.write_cstring("user_id")
+	b.write_u32(1)
+	b.write_i16(1)
+	b.write_u32(oid_int8)
+	b.write_i16(8)
+	b.write_i32(-1)
+	b.write_i16(0)
+	// name text
+	_ = b.write_cstring("name")
+	b.write_u32(1)
+	b.write_i16(2)
+	b.write_u32(oid_text)
+	b.write_i16(-1)
+	b.write_i32(-1)
+	b.write_i16(0)
+	// bio text
+	_ = b.write_cstring("bio")
+	b.write_u32(1)
+	b.write_i16(3)
+	b.write_u32(oid_text)
+	b.write_i16(-1)
+	b.write_i32(-1)
+	b.write_i16(0)
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn mock_send_data_row(conn net.Conn, vals []str, nulls []bool) error {
+	var b msg_buf
+	start := b.start_msg(be_data_row)
+	b.write_i16(i16(len(vals)))
+	for i := 0; i < len(vals); i++ {
+		if nulls[i] {
+			b.write_i32(-1)
+		} else {
+			b.write_i32(i32(len(vals[i])))
+			b.write_string(vals[i])
+		}
+	}
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn mock_send_cmd_complete(conn net.Conn, tag str) error {
+	var b msg_buf
+	start := b.start_msg(be_command_complete)
+	_ = b.write_cstring(tag)
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn mock_send_empty(conn net.Conn, kind u8) error {
+	var b msg_buf
+	start := b.start_msg(kind)
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn mock_send_param_desc(conn net.Conn, oids []u32) error {
+	var b msg_buf
+	start := b.start_msg(be_param_desc)
+	b.write_i16(i16(len(oids)))
+	for _, oid := range oids {
+		b.write_u32(oid)
+	}
+	b.end_msg(start)
+	return write_all(conn, b.data)
+}
+
+fn (ms *mock_server) handle_scram(conn net.Conn, r *wire_reader, tls_active bool) error {
+	mechs := []str{mech_scram_sha256}
+	if tls_active && ms.offer_plus {
+		mechs = []str{mech_scram_sha256_plus, mech_scram_sha256}
+	}
+	try mock_send_auth_sasl(conn, mechs)
+	kind, payload := try r.read_message()
+	if kind != msg_password {
+		return errors.new("mock: expected SASLInitialResponse")
+	}
+	cur := cursor{data: payload}
+	mech := try cur.read_cstring()
+	ms.mu.lock()
+	ms.last_scram_mech = mech
+	ms.mu.unlock()
+	if mech != mech_scram_sha256 && mech != mech_scram_sha256_plus {
+		return errors.new("mock: unexpected mechanism " + mech)
+	}
+	init_len := try cur.read_i32()
+	init_bytes := try cur.read_bytes(i64(init_len))
+	client_first := str(init_bytes)
+	var expected_gs2 str
+	var expected_cbind []u8
+	if mech == mech_scram_sha256_plus {
+		expected_gs2 = "p=tls-server-end-point,,"
+		expected_cbind = append(expected_cbind, ...expected_gs2)
+		expected_cbind = append(expected_cbind, ...ms.tls_cb)
+	} else {
+		expected_gs2 = "n,,"
+		expected_cbind = []u8("n,,")
+	}
+	if !strings.has_prefix(client_first, expected_gs2) {
+		return errors.new("mock: unexpected gs2 header in " + client_first)
+	}
+	bare := client_first[len(expected_gs2):]
+	cf_attrs := try parse_scram_attrs(bare)
+	cnonce := cf_attrs["r"]
+	snonce := cnonce + "mockServerNonce"
+	salt := []u8("mock-salt-16byte")
+	salt_b64 := base64.standard.encode_to_string(salt)
+	iters := i64(2)
+	server_first := "r=" + snonce + ",s=" + salt_b64 + ",i=" + strconv.itoa(iters)
+	try mock_send_sasl_data(conn, auth_sasl_continue, []u8(server_first))
+
+	kind2, payload2 := try r.read_message()
+	if kind2 != msg_password {
+		return errors.new("mock: expected SASLResponse")
+	}
+	client_final := str(payload2)
+	cfin_attrs := try parse_scram_attrs(client_final)
+	if cfin_attrs["c"] != base64.standard.encode_to_string(expected_cbind) {
+		try mock_send_error(conn, "28P01", "channel binding mismatch", "", "")
+		return nil
+	}
+	proof_got, dec_err := base64.standard.decode_string(cfin_attrs["p"])
+	if dec_err != nil {
+		return dec_err
+	}
+	without_proof := "c=" + cfin_attrs["c"] + ",r=" + cfin_attrs["r"]
+	auth_msg := []u8(bare + "," + server_first + "," + without_proof)
+
+	salted := scram_hi([]u8(ms.password), salt, iters)
+	ckey := hmac.sum(sha256.new, salted, []u8("Client Key"))
+	stored := sha256.sum256(ckey)
+	csig := hmac.sum(sha256.new, stored[:], auth_msg)
+	expected_proof := make([]u8, len(ckey))
+	_ = subtle.xor_bytes(expected_proof, ckey, csig)
+	if subtle.constant_time_compare(proof_got, expected_proof) != 1 {
+		try mock_send_error(conn, "28P01", "password authentication failed", "", "")
+		return nil
+	}
+	skey := hmac.sum(sha256.new, salted, []u8("Server Key"))
+	ssig := hmac.sum(sha256.new, skey, auth_msg)
+	server_final := "v=" + base64.standard.encode_to_string(ssig)
+	try mock_send_sasl_data(conn, auth_sasl_final, []u8(server_final))
+	try mock_send_auth_int(conn, auth_ok)
+	return nil
+}
+
+fn (ms *mock_server) handle_conn(conn net.Conn) error {
+	defer conn.close()
+	r := new_wire_reader(conn, 1024 * 1024)
+
+	code, _, _, _, err := mock_read_startup(&r)
+	if err != nil {
+		return err
+	}
+	if code == cancel_request_code {
+		ms.mu.lock()
+		ms.cancel_seen = true
+		ms.mu.unlock()
+		return nil
+	}
+	tls_active := false
+	if code == ssl_request_code {
+		if !ms.reject_ssl && ms.tls_cfg != nil {
+			try write_all(conn, []u8{'S'})
+			tconn := tls.server(conn, ms.tls_cfg)
+			if herr := tconn.handshake(); herr != nil {
+				_ = tconn.close()
+				return nil
+			}
+			conn = tconn
+			r = new_wire_reader(conn, 1024 * 1024)
+			tls_active = true
+		} else {
+			try write_all(conn, []u8{'N'})
+		}
+		code, _, _, _, err = mock_read_startup(&r)
+		if err != nil {
+			return nil
+		}
+	}
+
+	ms.mu.lock()
+	ms.conns++
+	ms.mu.unlock()
+
+	switch ms.auth {
+	case .trust:
+		try mock_send_auth_int(conn, auth_ok)
+	case .cleartext:
+		try mock_send_auth_int(conn, auth_cleartext)
+		kind, payload := try r.read_message()
+		if kind != msg_password {
+			return errors.new("mock: expected password msg")
+		}
+		cur := cursor{data: payload}
+		pw := try cur.read_cstring()
+		if pw != ms.password {
+			try mock_send_error(conn, "28P01", "password authentication failed", "", "")
+			return nil
+		}
+		try mock_send_auth_int(conn, auth_ok)
+	case .scram:
+		try ms.handle_scram(conn, &r, tls_active)
+	case .md5:
+		var b msg_buf
+		start := b.start_msg(be_auth)
+		b.write_i32(auth_md5)
+		b.write_bytes([]u8{1, 2, 3, 4})
+		b.end_msg(start)
+		try write_all(conn, b.data)
+		return nil
+	}
+
+	try mock_send_param_status(conn, "server_version", "17.2")
+	try mock_send_param_status(conn, "client_encoding", "UTF8")
+	try mock_send_backend_key(conn, 1234, 5678)
+	try mock_send_notice(conn, "welcome notice")
+	try mock_send_ready(conn, tx_status_idle)
+
+	tx_status := tx_status_idle
+	cur_sql := ""
+	has_describe := false
+	is_stmt_describe := false
+	is_close := false
+	var cur_params []str
+
+	for {
+		kind, payload, rerr := r.read_message()
+		if rerr != nil {
+			return nil
+		}
+		switch kind {
+		case msg_terminate:
+			return nil
+		case msg_parse:
+			c := cursor{data: payload}
+			_ = try c.read_cstring() // stmt name
+			cur_sql = try c.read_cstring()
+			has_describe = false
+			is_close = false
+			ms.mu.lock()
+			ms.last_sql = cur_sql
+			if strings.has_prefix(cur_sql, "BEGIN") || cur_sql == "COMMIT" || cur_sql == "ROLLBACK" {
+				ms.seen_tx_sqls = append(ms.seen_tx_sqls, cur_sql)
+			}
+			ms.mu.unlock()
+		case msg_describe:
+			c := cursor{data: payload}
+			target := try c.read_u8()
+			_ = try c.read_cstring()
+			has_describe = true
+			if target == 'S' {
+				is_stmt_describe = true
+				try mock_send_empty(conn, be_parse_complete)
+				try mock_send_param_desc(conn, []u32{oid_int8})
+				try mock_send_row_desc_users(conn)
+			} else {
+				is_stmt_describe = false
+			}
+		case msg_bind:
+			c := cursor{data: payload}
+			_ = try c.read_cstring() // portal
+			_ = try c.read_cstring() // stmt
+			nfmt := try c.read_i16()
+			for i := 0; i < i64(nfmt); i++ {
+				_ = try c.read_i16()
+			}
+			npar := try c.read_i16()
+			cur_params = nil
+			for i := 0; i < i64(npar); i++ {
+				plen := try c.read_i32()
+				if plen >= 0 {
+					pb := try c.read_bytes(i64(plen))
+					cur_params = append(cur_params, str(pb))
+				} else {
+					cur_params = append(cur_params, "<NULL>")
+				}
+			}
+		case msg_close:
+			is_close = true
+		case msg_execute:
+			if ms.delay_ms > 0 {
+				_ = task.sleep(time.milliseconds(ms.delay_ms))
+			}
+			if cur_sql == "SELECT SLOW" {
+				_ = task.sleep(time.milliseconds(300))
+			}
+		case msg_sync:
+			if is_close {
+				try mock_send_empty(conn, be_close_complete)
+				try mock_send_ready(conn, tx_status)
+				is_close = false
+				continue
+			}
+			if is_stmt_describe {
+				is_stmt_describe = false
+				has_describe = false
+				try mock_send_ready(conn, tx_status)
+				continue
+			}
+			try mock_send_empty(conn, be_parse_complete)
+			try mock_send_empty(conn, be_bind_complete)
+			if cur_sql == "SELECT DUP" {
+				try mock_send_error(conn, "23505", "duplicate key value violates unique constraint", "users_email_key", "Key (email)=(dup@example.com) already exists.")
+				try mock_send_ready(conn, tx_status)
+				continue
+			}
+			if strings.has_prefix(cur_sql, "INSERT") {
+				try mock_send_cmd_complete(conn, "INSERT 0 1")
+			} else if strings.has_prefix(cur_sql, "BEGIN") {
+				tx_status = tx_status_in_tx
+				try mock_send_cmd_complete(conn, "BEGIN")
+			} else if cur_sql == "COMMIT" {
+				tx_status = tx_status_idle
+				try mock_send_cmd_complete(conn, "COMMIT")
+			} else if cur_sql == "ROLLBACK" {
+				tx_status = tx_status_idle
+				try mock_send_cmd_complete(conn, "ROLLBACK")
+			} else if cur_sql == "SELECT 1" {
+				if has_describe {
+					try mock_send_row_desc_users(conn)
+				}
+				try mock_send_cmd_complete(conn, "SELECT 1")
+			} else if cur_sql == "SELECT EMPTY" {
+				if has_describe {
+					try mock_send_row_desc_users(conn)
+				}
+				try mock_send_cmd_complete(conn, "SELECT 0")
+			} else if cur_sql == "SELECT balance FROM accounts" {
+				if has_describe {
+					var db msg_buf
+					start := db.start_msg(be_row_desc)
+					db.write_i16(1)
+					_ = db.write_cstring("balance")
+					db.write_u32(1)
+					db.write_i16(1)
+					db.write_u32(oid_int8)
+					db.write_i16(8)
+					db.write_i32(-1)
+					db.write_i16(0)
+					db.end_msg(start)
+					try write_all(conn, db.data)
+				}
+				try mock_send_data_row(conn, []str{"250"}, []bool{false})
+				try mock_send_cmd_complete(conn, "SELECT 1")
+			} else if cur_sql == "SELECT user_id, name, bio FROM users" {
+				if has_describe {
+					try mock_send_row_desc_users(conn)
+				}
+				try mock_send_data_row(conn, []str{"1", "alice", "hi"}, []bool{false, false, false})
+				try mock_send_data_row(conn, []str{"2", "bob", ""}, []bool{false, false, true})
+				try mock_send_cmd_complete(conn, "SELECT 2")
+			} else {
+				try mock_send_cmd_complete(conn, "SELECT 0")
+			}
+			has_describe = false
+			try mock_send_ready(conn, tx_status)
+		default:
+			// Ignore.
+		}
+	}
+	return nil
+}
+
+fn test_connect_scram_and_queries(t *testing.T) void {
+	ms, port, err := start_mock_server(.scram, "s3cr3t", true)
+	t.assert(err == nil, "start_mock_server failed")
+	defer ms.close()
+
+	notice_count := 0
+	var srv_err error
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			srv_err = ms.serve_one()
+			return nil
+		})
+
+		conn, cerr := connect({
+			host: "127.0.0.1",
+			port: port,
+			user: "app",
+			database: "mydb",
+			password: "s3cr3t",
+			ssl_mode: .prefer,
+			on_notice: (n Notice) void => {
+				if n.message == "welcome notice" {
+					notice_count++
+				}
+			},
+		})
+		t.assert(cerr == nil, "connect failed")
+		if cerr != nil {
+			return cerr
+		}
+		defer conn.close()
+
+		ver, ok := conn.server_parameter("server_version")
+		t.assert(ok && ver == "17.2", "server_version mismatch")
+		t.assert(notice_count == 1, "expected 1 startup notice")
+
+		tag, eerr := conn.exec("INSERT INTO users (name) VALUES ($1)", "alice")
+		t.assert(eerr == nil && tag.command == "INSERT" && tag.rows_affected == 1, "exec tag mismatch")
+
+		// Query multiple rows with scan() and nullable Option<str>.
+		qrows, qerr := conn.query("SELECT user_id, name, bio FROM users")
+		t.assert(qerr == nil, "query users failed")
+		var u_ids []i64
+		var u_names []str
+		var u_bios []Option<str>
+		for qrows.next() {
+			var uid i64
+			var uname str
+			var ubio Option<str>
+			t.assert(qrows.scan(&uid, &uname, &ubio) == nil, "scan user failed")
+			u_ids = append(u_ids, uid)
+			u_names = append(u_names, uname)
+			u_bios = append(u_bios, ubio)
+		}
+		t.assert(qrows.err() == nil && len(u_ids) == 2, "expected 2 users")
+		t.assert(u_ids[0] == 1 && u_names[0] == "alice" && u_bios[0] == Option<str>.some("hi"), "user 0 mismatch")
+		t.assert(u_ids[1] == 2 && u_names[1] == "bob" && u_bios[1].is_none(), "user 1 mismatch")
+		_ = qrows.close()
+
+		// Scalar query via scan().
+		brows, bqerr := conn.query("SELECT balance FROM accounts")
+		t.assert(bqerr == nil && brows.next(), "query balance failed")
+		var bal i64
+		t.assert(brows.scan(&bal) == nil && bal == 250, "scalar scan mismatch")
+		_ = brows.close()
+
+		// Empty result set.
+		erows, eqerr := conn.query("SELECT EMPTY")
+		t.assert(eqerr == nil && !erows.next() && erows.err() == nil, "expected 0 rows")
+		_ = erows.close()
+
+		// Early close drains remaining rows so next query succeeds cleanly.
+		rows, rerr := conn.query("SELECT user_id, name, bio FROM users")
+		t.assert(rerr == nil, "query failed")
+		t.assert(rows.next(), "expected first row")
+		var id i64
+		var name str
+		var bio *str
+		t.assert(rows.scan(&id, &name, &bio) == nil && id == 1 && name == "alice", "scan failed")
+		t.assert(rows.close() == nil, "early close failed")
+
+		// Dynamic values() inspection.
+		rows2, rerr2 := conn.query("SELECT user_id, name, bio FROM users")
+		t.assert(rerr2 == nil, "second query failed")
+		t.assert(rows2.next(), "expected row 1")
+		vals, verr := rows2.values()
+		t.assert(verr == nil && len(vals) == 3, "values failed")
+		switch vals[0] {
+		case .int(n):
+			t.assert(n == 1, "expected int 1")
+		default:
+			t.error("expected .int value")
+		}
+		t.assert(rows2.next(), "expected row 2")
+		vals2, _ := rows2.values()
+		switch vals2[2] {
+		case .null:
+		default:
+			t.error("expected .null bio on row 2")
+		}
+		t.assert(!rows2.next(), "expected EOF")
+		t.assert(rows2.err() == nil, "unexpected rows2 err")
+		_ = rows2.close()
+
+		// Structured *Error SQLSTATE inspection.
+		_, derr := conn.exec("SELECT DUP")
+		pg_err, is_pg := errors.as<*Error>(derr)
+		t.assert(is_pg && pg_err.code == "23505" && pg_err.constraint == "users_email_key", "expected *pg.Error 23505")
+
+		// Prepared statement lifecycle.
+		stmt, perr := conn.prepare("SELECT user_id, name, bio FROM users")
+		t.assert(perr == nil, "prepare failed")
+		if perr == nil {
+			t.assert(len(stmt.param_oids()) == 1 && stmt.param_oids()[0] == oid_int8, "stmt param_oids mismatch")
+			t.assert(len(stmt.columns()) == 3, "stmt columns mismatch")
+			srows, sqerr := stmt.query(1)
+			t.assert(sqerr == nil, "stmt.query failed")
+			if sqerr == nil {
+				t.assert(srows.next(), "expected row from stmt.query")
+				var sid i64
+				var sname str
+				var sbio Option<str>
+				t.assert(srows.scan(&sid, &sname, &sbio) == nil && sid == 1 && sname == "alice" && sbio == Option<str>.some("hi"), "stmt scan mismatch")
+				_ = srows.close()
+			}
+			_ = stmt.close()
+			_, closed_err := stmt.exec(1)
+			t.assert(errors.is(closed_err, err_closed()), "expected err_closed on closed stmt")
+		}
+
+		return nil
+	})
+	t.assert(srv_err == nil, "mock server error")
+}
+
+fn test_auth_errors_and_ssl_require(t *testing.T) void {
+	// Wrong SCRAM password fails.
+	ms1, port1, _ := start_mock_server(.scram, "right", true)
+	defer ms1.close()
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			_ = ms1.serve_one()
+			return nil
+		})
+		_, err := connect({host: "127.0.0.1", port: port1, user: "app", password: "wrong", ssl_mode: .disable})
+		t.assert(err != nil, "expected wrong password error")
+		return nil
+	})
+
+	// MD5 rejected explicitly.
+	ms2, port2, _ := start_mock_server(.md5, "pw", true)
+	defer ms2.close()
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			_ = ms2.serve_one()
+			return nil
+		})
+		_, err := connect({host: "127.0.0.1", port: port2, user: "app", password: "pw", ssl_mode: .disable})
+		t.assert(err != nil && strings.contains(err.error(), "MD5"), "expected explicit MD5 error")
+		return nil
+	})
+
+	// ssl_mode: .require fails when server replies 'N'.
+	ms3, port3, _ := start_mock_server(.trust, "", true)
+	defer ms3.close()
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			_ = ms3.serve_one()
+			return nil
+		})
+		_, err := connect({host: "127.0.0.1", port: port3, user: "app", ssl_mode: .require})
+		t.assert(err != nil && strings.contains(err.error(), "SSL"), "expected SSL required error")
+		return nil
+	})
+
+	// Cleartext password works when requested by server.
+	ms4, port4, _ := start_mock_server(.cleartext, "clearpw", true)
+	defer ms4.close()
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			_ = ms4.serve_one()
+			return nil
+		})
+		conn, err := connect({host: "127.0.0.1", port: port4, user: "app", password: "clearpw", ssl_mode: .disable})
+		t.assert(err == nil, "cleartext connect failed")
+		if conn != nil {
+			_ = conn.close()
+		}
+		return nil
+	})
+}
+
+fn test_pool_transactions_and_concurrency(t *testing.T) void {
+	ms, port, _ := start_mock_server(.trust, "", true)
+	ms.delay_ms = 5
+	defer ms.close()
+
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			_ = ms.serve_n(2)
+			return nil
+		})
+
+		pool, err := open_pool({
+			host: "127.0.0.1",
+			port: port,
+			user: "app",
+			database: "mydb",
+			ssl_mode: .disable,
+			max_conns: 2,
+			min_conns: 1,
+		})
+		t.assert(err == nil, "open_pool failed")
+		if pool == nil {
+			return err
+		}
+		defer pool.close()
+
+		st0 := pool.stats()
+		t.assert(st0.total_conns == 1 && st0.idle_conns == 1 && st0.max_conns == 2, "initial pool stats mismatch")
+
+		// Transaction commit via with_tx_options.
+		tx_err := pool.with_tx_options({
+			isolation: .serializable,
+			access_mode: .read_only,
+			deferrable: .deferrable,
+		}, (tx *Tx) error => {
+			brows := try tx.query("SELECT balance FROM accounts")
+			defer brows.close()
+			t.assert(brows.next(), "expected balance row in tx")
+			var bal i64
+			try brows.scan(&bal)
+			t.assert(bal == 250, "tx balance mismatch")
+			return brows.err()
+		})
+		t.assert(tx_err == nil, "with_tx_options failed")
+
+		// Transaction rollback on callback error.
+		boom := errors.new("abort tx")
+		rb_err := pool.with_tx((tx *Tx) error => {
+			return boom
+		})
+		t.assert(errors.is(rb_err, boom), "expected boom error from with_tx")
+
+		ms.mu.lock()
+		tx_sqls := ms.seen_tx_sqls
+		ms.mu.unlock()
+		t.assert(len(tx_sqls) >= 4, "expected BEGIN/COMMIT/BEGIN/ROLLBACK")
+		t.assert(tx_sqls[0] == "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE", "begin SQL mismatch: " + tx_sqls[0])
+		t.assert(tx_sqls[1] == "COMMIT", "expected COMMIT")
+		t.assert(tx_sqls[3] == "ROLLBACK", "expected ROLLBACK")
+
+		// 6 concurrent tasks share max_conns=2.
+		conc_err := task.scope((cs task.Scope) error => {
+			for i := 0; i < 6; i++ {
+				cs.spawn(() error => {
+					_, e := pool.exec("INSERT INTO t VALUES (1)")
+					return e
+				})
+			}
+			return nil
+		})
+		t.assert(conc_err == nil, "concurrent pool queries failed")
+
+		st1 := pool.stats()
+		t.assert(st1.total_conns <= 2 && st1.acquired_conns == 0, "pool stats after burst mismatch")
+
+		ms.mu.lock()
+		accepted := ms.conns
+		ms.mu.unlock()
+		t.assert(accepted <= 2, "pool exceeded max_conns")
+
+		_ = pool.close()
+		cerr := pool.ping()
+		t.assert(errors.is(cerr, err_closed()), "expected err_closed after pool.close")
+		return nil
+	})
+}
+
+fn test_task_timeout_sends_cancel(t *testing.T) void {
+	ms, port, _ := start_mock_server(.trust, "", true)
+	defer ms.close()
+
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			_ = ms.serve_n(2)
+			return nil
+		})
+
+		conn, cerr := connect({host: "127.0.0.1", port: port, user: "app", ssl_mode: .disable})
+		t.assert(cerr == nil, "connect failed")
+		if conn == nil {
+			return cerr
+		}
+		defer conn.close()
+
+		err := task.with_timeout(time.milliseconds(40), (ts task.Scope) error => {
+			_, e := conn.exec("SELECT SLOW")
+			return e
+		})
+		t.assert(errors.is(err, task.err_deadline_exceeded()), "expected deadline exceeded")
+		t.assert(conn.is_closed(), "canceled connection should be marked broken")
+
+		// Give the best-effort cancel request a moment to reach the mock server.
+		_ = task.sleep(time.milliseconds(30))
+		ms.mu.lock()
+		saw_cancel := ms.cancel_seen
+		ms.mu.unlock()
+		t.assert(saw_cancel, "expected CancelRequest to be sent on timeout")
+		return nil
+	})
+}
+
+fn make_test_tls_cert() (*tls.Config, *x509.CertPool, []u8, error) {
+	ec_key := try ecdsa.generate_key(.p256)
+	priv := try x509.new_ecdsa_private_key(ec_key)
+	pub_info := try priv.public_key()
+	now := time.now()
+	tmpl := &x509.CertificateTemplate{
+		serial_number: []u8{1},
+		subject: x509.Name{common_name: "pg-test"},
+		not_before: now.add(time.hours(-1)),
+		not_after: now.add(time.hours(24)),
+		ip_addresses: [][]u8{[]u8{127, 0, 0, 1}},
+		key_usage: x509.key_usage_digital_signature | x509.key_usage_cert_sign,
+		ext_key_usage: []str{x509.ext_key_usage_server_auth},
+		basic_constraints_valid: true,
+		is_ca: true,
+	}
+	der := try x509.create_certificate(tmpl, nil, pub_info, priv)
+	leaf := try x509.parse_certificate(der)
+	cb, ok := tls_server_end_point(leaf)
+	if !ok {
+		return nil, nil, nil, errors.new("expected supported tls-server-end-point hash")
+	}
+	roots := x509.new_cert_pool()
+	try roots.add_cert(leaf)
+	srv_cfg := &tls.Config{
+		certificates: []tls.Certificate{
+			{chain: [][]u8{der}, private_key: priv, leaf: leaf},
+		},
+	}
+	return srv_cfg, roots, cb, nil
+}
+
+fn test_tls_scram_plus_and_ssl_modes(t *testing.T) void {
+	srv_cfg, roots, cb, cerr := make_test_tls_cert()
+	t.assert(cerr == nil, "make_test_tls_cert failed")
+	if cerr != nil {
+		return
+	}
+
+	ms, port, err := start_mock_server(.scram, "tlspw", false)
+	t.assert(err == nil, "start_mock_server failed")
+	ms.tls_cfg = srv_cfg
+	ms.tls_cb = cb
+	ms.offer_plus = true
+	defer ms.close()
+
+	// 1. verify_full with matching IP SAN and root CA succeeds and uses SCRAM-SHA-256-PLUS.
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			_ = ms.serve_one()
+			return nil
+		})
+		conn, e := connect({
+			host: "127.0.0.1",
+			port: port,
+			user: "app",
+			password: "tlspw",
+			ssl_mode: .verify_full,
+			tls_config: &tls.Config{root_cas: roots},
+		})
+		t.assert(e == nil, "verify_full connect failed")
+		if conn != nil {
+			brows, bqerr := conn.query("SELECT balance FROM accounts")
+			t.assert(bqerr == nil && brows.next(), "query over TLS failed")
+			if bqerr == nil {
+				var bal i64
+				t.assert(brows.scan(&bal) == nil && bal == 250, "balance over TLS mismatch")
+				_ = brows.close()
+			}
+			_ = conn.close()
+		}
+		return nil
+	})
+	ms.mu.lock()
+	mech := ms.last_scram_mech
+	ms.mu.unlock()
+	t.assert(mech == mech_scram_sha256_plus, "expected SCRAM-SHA-256-PLUS over TLS, got " + mech)
+
+	// 2. verify_full with mismatched server_name fails.
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			_ = ms.serve_one()
+			return nil
+		})
+		_, e := connect({
+			host: "127.0.0.1",
+			port: port,
+			user: "app",
+			password: "tlspw",
+			ssl_mode: .verify_full,
+			tls_config: &tls.Config{root_cas: roots, server_name: "wrong.example"},
+		})
+		t.assert(e != nil, "expected verify_full hostname mismatch error")
+		return nil
+	})
+
+	// 3. verify_ca with mismatched server_name succeeds (chain verified, hostname skipped).
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			_ = ms.serve_one()
+			return nil
+		})
+		conn, e := connect({
+			host: "127.0.0.1",
+			port: port,
+			user: "app",
+			password: "tlspw",
+			ssl_mode: .verify_ca,
+			tls_config: &tls.Config{root_cas: roots, server_name: "wrong.example"},
+		})
+		t.assert(e == nil, "verify_ca should ignore hostname mismatch")
+		if conn != nil {
+			_ = conn.close()
+		}
+		return nil
+	})
+
+	// 4. verify_ca with empty root pool fails.
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			_ = ms.serve_one()
+			return nil
+		})
+		_, e := connect({
+			host: "127.0.0.1",
+			port: port,
+			user: "app",
+			password: "tlspw",
+			ssl_mode: .verify_ca,
+			tls_config: &tls.Config{root_cas: x509.new_cert_pool()},
+		})
+		t.assert(e != nil, "expected verify_ca untrusted root error")
+		return nil
+	})
+
+	// 5. require without root CA succeeds over TLS 1.3.
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			_ = ms.serve_one()
+			return nil
+		})
+		conn, e := connect({
+			host: "127.0.0.1",
+			port: port,
+			user: "app",
+			password: "tlspw",
+			ssl_mode: .require,
+		})
+		t.assert(e == nil, "require over TLS failed")
+		if conn != nil {
+			_ = conn.close()
+		}
+		return nil
+	})
+}
+
+fn check_push_iterators(t *testing.T, pool *Pool) error {
+	// 1. Early break from rows.all() must drain and release the pooled connection.
+	rows1, err1 := pool.query("SELECT user_id, name, bio FROM users")
+	t.assert(err1 == nil, "query 1 failed")
+	seen := 0
+	for row := range rows1.all() {
+		var id i64
+		var name str
+		var bio Option<str>
+		t.assert(row.scan(&id, &name, &bio) == nil, "scan in all() failed")
+		t.assert(id == 1 && name == "alice" && bio == Option<str>.some("hi"), "row 1 mismatch")
+		seen++
+		break
+	}
+	t.assert(seen == 1 && rows1.err() == nil, "all() early break mismatch")
+	t.assert(pool.stats().idle_conns == 1, "pooled conn must be released after early break")
+
+	// 2. all_values() with Value accessor methods.
+	rows2, err2 := pool.query("SELECT user_id, name, bio FROM users")
+	t.assert(err2 == nil, "query 2 failed")
+	var names []str
+	for vals := range rows2.all_values() {
+		name := vals[1].as_str() or ""
+		names = append(names, name)
+		if len(names) == 2 {
+			t.assert(vals[2].is_null(), "row 2 bio should be null")
+		}
+	}
+	t.assert(rows2.err() == nil && len(names) == 2 && names[0] == "alice" && names[1] == "bob", "all_values() mismatch")
+	t.assert(pool.stats().idle_conns == 1, "pooled conn must be released after all_values()")
+	return nil
+}
+
+fn test_rows_push_iterators_and_early_break(t *testing.T) void {
+	ms, port, err := start_mock_server(.trust, "", true)
+	t.assert(err == nil, "start_mock_server failed")
+	defer ms.close()
+
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			_ = ms.serve_one()
+			return nil
+		})
+
+		pool, perr := open_pool({
+			host: "127.0.0.1",
+			port: port,
+			user: "app",
+			database: "mydb",
+			ssl_mode: .disable,
+			max_conns: 1,
+			min_conns: 1,
+		})
+		t.assert(perr == nil, "open_pool failed")
+		if pool == nil {
+			return perr
+		}
+		defer pool.close()
+		return check_push_iterators(t, pool)
+	})
+}
