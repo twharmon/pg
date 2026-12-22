@@ -1,7 +1,6 @@
 // PostgreSQL v3 wire protocol framing and message parsers.
 
 import (
-	"bufio"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -52,8 +51,15 @@ const auth_sasl i32 = 10
 const auth_sasl_continue i32 = 11
 const auth_sasl_final i32 = 12
 
+const default_wire_buf_size i64 = 32768
+const max_retained_scratch_bytes i64 = 1024 * 1024
+
 type wire_reader struct {
-	r         *bufio.Reader
+	rd        io.Reader
+	rbuf      []u8
+	rpos      i64
+	rlen      i64
+	scratch   []u8
 	max_bytes i64
 	hdr       [5]u8
 }
@@ -64,19 +70,115 @@ fn new_wire_reader(rd io.Reader, max_bytes i64) wire_reader {
 		limit = default_max_message_bytes
 	}
 	return wire_reader{
-		r: bufio.new_reader_size(rd, 8192),
+		rd: rd,
+		rbuf: make([]u8, default_wire_buf_size),
 		max_bytes: limit,
 	}
 }
 
-// Reads one backend message (type byte + payload without the 4-byte length word).
-fn (w *wire_reader) read_message() (u8, []u8, error) {
-	_, err := io.read_full(w.r, w.hdr[:])
-	if err != nil {
-		return 0, nil, err
+fn (w *wire_reader) fill_at_least(need i64) error {
+	if w.rlen - w.rpos >= need {
+		return nil
 	}
-	kind := w.hdr[0]
-	msg_len := i64(i32(binary.big_endian().u32(w.hdr[1:5])))
+	if w.rpos > 0 {
+		rem := w.rlen - w.rpos
+		if rem > 0 {
+			_ = copy(w.rbuf[:rem], w.rbuf[w.rpos:w.rlen])
+		}
+		w.rpos = 0
+		w.rlen = rem
+	}
+	for w.rlen < need {
+		n, err := w.rd.read(w.rbuf[w.rlen:])
+		if n > 0 {
+			w.rlen += n
+		}
+		if w.rlen >= need {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.eof()
+		}
+	}
+	return nil
+}
+
+fn (w *wire_reader) read_exact(dst []u8) error {
+	off := i64(0)
+	avail := w.rlen - w.rpos
+	if avail > 0 {
+		take := avail
+		if take > len(dst) {
+			take = len(dst)
+		}
+		_ = copy(dst[:take], w.rbuf[w.rpos:w.rpos + take])
+		w.rpos += take
+		off += take
+	}
+	if off < len(dst) {
+		_, err := io.read_full(w.rd, dst[off:])
+		return err
+	}
+	return nil
+}
+
+fn read_u32_be(b []u8, pos i64) u32 {
+	return (u32(b[pos]) << 24) | (u32(b[pos + 1]) << 16) | (u32(b[pos + 2]) << 8) | u32(b[pos + 3])
+}
+
+fn read_i32_be(b []u8, pos i64) i32 {
+	return i32(read_u32_be(b, pos))
+}
+
+fn read_i16_be(b []u8, pos i64) i16 {
+	return i16((u16(b[pos]) << 8) | u16(b[pos + 1]))
+}
+
+// Reads one backend message (type byte + payload without the 4-byte length word).
+// The returned payload slice aliases internal reader buffers and is valid until
+// the next call to `read_message`.
+fn (w *wire_reader) read_message() (u8, []u8, error) {
+	// Fast path: full header + payload already buffered in `rbuf`.
+	avail := w.rlen - w.rpos
+	if avail >= 5 {
+		kind := w.rbuf[w.rpos]
+		msg_len := i64(read_i32_be(w.rbuf, w.rpos + 1))
+		if msg_len < 4 {
+			return 0, nil, protocol_error("invalid message length")
+		}
+		if msg_len > w.max_bytes {
+			return 0, nil, protocol_error("message exceeds max_message_bytes")
+		}
+		payload_len := msg_len - 4
+		total := 5 + payload_len
+		if avail >= total {
+			start := w.rpos + 5
+			w.rpos += total
+			if payload_len == 0 {
+				return kind, nil, nil
+			}
+			return kind, w.rbuf[start:start + payload_len], nil
+		}
+		if total <= len(w.rbuf) {
+			try w.fill_at_least(total)
+			start := w.rpos + 5
+			w.rpos += total
+			if payload_len == 0 {
+				return kind, nil, nil
+			}
+			return kind, w.rbuf[start:start + payload_len], nil
+		}
+		// Large message: skip the 5-byte header and read payload into `scratch`.
+		w.rpos += 5
+		return w.read_large_payload(kind, payload_len)
+	}
+
+	try w.fill_at_least(5)
+	kind := w.rbuf[w.rpos]
+	msg_len := i64(read_i32_be(w.rbuf, w.rpos + 1))
 	if msg_len < 4 {
 		return 0, nil, protocol_error("invalid message length")
 	}
@@ -84,19 +186,53 @@ fn (w *wire_reader) read_message() (u8, []u8, error) {
 		return 0, nil, protocol_error("message exceeds max_message_bytes")
 	}
 	payload_len := msg_len - 4
+	total := 5 + payload_len
+	if total <= len(w.rbuf) {
+		try w.fill_at_least(total)
+		start := w.rpos + 5
+		w.rpos += total
+		if payload_len == 0 {
+			return kind, nil, nil
+		}
+		return kind, w.rbuf[start:start + payload_len], nil
+	}
+	w.rpos += 5
+	return w.read_large_payload(kind, payload_len)
+}
+
+fn (w *wire_reader) read_large_payload(kind u8, payload_len i64) (u8, []u8, error) {
 	if payload_len == 0 {
 		return kind, nil, nil
 	}
-	payload := make([]u8, payload_len)
-	_, err = io.read_full(w.r, payload)
-	if err != nil {
-		return 0, nil, err
+	var payload []u8
+	if payload_len <= max_retained_scratch_bytes {
+		if cap(w.scratch) < payload_len {
+			w.scratch = make([]u8, payload_len)
+		}
+		payload = w.scratch[:payload_len]
+	} else {
+		payload = make([]u8, payload_len)
 	}
+	try w.read_exact(payload)
 	return kind, payload, nil
 }
 
 fn (w *wire_reader) read_byte() (u8, error) {
-	return w.r.read_byte()
+	if w.rpos < w.rlen {
+		b := w.rbuf[w.rpos]
+		w.rpos++
+		return b, nil
+	}
+	// Read a single byte directly so SSLRequest negotiation never over-reads
+	// past 'S' before handing the socket to TLS.
+	n, err := w.rd.read(w.hdr[:1])
+	if n > 0 {
+		return w.hdr[0], nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return 0, io.eof()
 }
 
 type msg_buf struct {
@@ -120,13 +256,19 @@ fn (m *msg_buf) start_untyped() i64 {
 }
 
 fn (m *msg_buf) end_msg(start i64) void {
-	length := len(m.data) - start - 1
-	binary.big_endian().put_u32(m.data[start + 1:start + 5], u32(length))
+	length := u32(len(m.data) - start - 1)
+	m.data[start + 1] = u8(length >> 24)
+	m.data[start + 2] = u8(length >> 16)
+	m.data[start + 3] = u8(length >> 8)
+	m.data[start + 4] = u8(length)
 }
 
 fn (m *msg_buf) end_untyped(start i64) void {
-	length := len(m.data) - start
-	binary.big_endian().put_u32(m.data[start:start + 4], u32(length))
+	length := u32(len(m.data) - start)
+	m.data[start] = u8(length >> 24)
+	m.data[start + 1] = u8(length >> 16)
+	m.data[start + 2] = u8(length >> 8)
+	m.data[start + 3] = u8(length)
 }
 
 fn (m *msg_buf) write_u8(v u8) void {
@@ -134,15 +276,17 @@ fn (m *msg_buf) write_u8(v u8) void {
 }
 
 fn (m *msg_buf) write_i16(v i16) void {
-	m.data = binary.big_endian().append_u16(m.data, u16(v))
+	uv := u16(v)
+	m.data = append(m.data, u8(uv >> 8), u8(uv))
 }
 
 fn (m *msg_buf) write_i32(v i32) void {
-	m.data = binary.big_endian().append_u32(m.data, u32(v))
+	uv := u32(v)
+	m.data = append(m.data, u8(uv >> 24), u8(uv >> 16), u8(uv >> 8), u8(uv))
 }
 
 fn (m *msg_buf) write_u32(v u32) void {
-	m.data = binary.big_endian().append_u32(m.data, v)
+	m.data = append(m.data, u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v))
 }
 
 fn (m *msg_buf) write_bytes(b []u8) void {
@@ -518,24 +662,140 @@ type data_field struct {
 }
 
 fn parse_data_row(payload []u8) ([]data_field, error) {
-	c := cursor{data: payload}
-	count := try c.read_i16()
+	return parse_data_row_into(payload, nil)
+}
+
+fn parse_data_row_into(payload []u8, dst []data_field) ([]data_field, error) {
+	plen := len(payload)
+	if plen < 2 {
+		return nil, protocol_error("truncated message")
+	}
+	count := i64(read_i16_be(payload, 0))
 	if count < 0 {
 		return nil, protocol_error("negative data row column count")
 	}
-	fields := make([]data_field, 0, i64(count))
-	for i := 0; i < i64(count); i++ {
-		length := try c.read_i32()
+	var fields []data_field
+	if cap(dst) >= count {
+		fields = dst[:count]
+	} else {
+		fields = make([]data_field, count)
+	}
+	pos := i64(2)
+	for i := 0; i < count; i++ {
+		if plen - pos < 4 {
+			return nil, protocol_error("truncated message")
+		}
+		length := i64(read_i32_be(payload, pos))
+		pos += 4
 		if length == -1 {
-			fields = append(fields, data_field{is_null: true})
+			fields[i] = data_field{is_null: true}
 		} else if length < -1 {
 			return nil, protocol_error("invalid data row field length")
 		} else {
-			data := try c.read_bytes(i64(length))
-			fields = append(fields, data_field{data: data})
+			if plen - pos < length {
+				return nil, protocol_error("truncated message")
+			}
+			fields[i] = data_field{data: payload[pos:pos + length]}
+			pos += length
 		}
 	}
 	return fields, nil
+}
+
+fn bytes_eq_str(b []u8, s str) bool {
+	if len(b) != len(s) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] != s[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn bytes_has_prefix(b []u8, s str) bool {
+	if len(b) < len(s) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if b[i] != s[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn parse_tag_count(b []u8) (i64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var acc i64
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		acc = acc * 10 + i64(c - '0')
+	}
+	return acc, true
+}
+
+fn parse_command_tag_bytes(payload []u8) (CommandTag, error) {
+	end := i64(0)
+	found_nul := false
+	for end < len(payload) {
+		if payload[end] == 0 {
+			found_nul = true
+			break
+		}
+		end++
+	}
+	if !found_nul {
+		return CommandTag{}, protocol_error("unterminated cstring")
+	}
+	start := i64(0)
+	for start < end && (payload[start] == ' ' || payload[start] == '\t' || payload[start] == '\r' || payload[start] == '\n') {
+		start++
+	}
+	for end > start && (payload[end - 1] == ' ' || payload[end - 1] == '\t' || payload[end - 1] == '\r' || payload[end - 1] == '\n') {
+		end--
+	}
+	raw := payload[start:end]
+	if len(raw) == 0 {
+		return CommandTag{}, nil
+	}
+	// Fast paths for high-frequency tags without heap string allocations.
+	if bytes_has_prefix(raw, "SELECT ") {
+		if n, ok := parse_tag_count(raw[7:]); ok {
+			return CommandTag{command: "SELECT", rows_affected: n}, nil
+		}
+	} else if bytes_has_prefix(raw, "UPDATE ") {
+		if n, ok := parse_tag_count(raw[7:]); ok {
+			return CommandTag{command: "UPDATE", rows_affected: n}, nil
+		}
+	} else if bytes_has_prefix(raw, "DELETE ") {
+		if n, ok := parse_tag_count(raw[7:]); ok {
+			return CommandTag{command: "DELETE", rows_affected: n}, nil
+		}
+	} else if bytes_has_prefix(raw, "INSERT ") {
+		sp := len(raw) - 1
+		for sp >= 7 && raw[sp] != ' ' {
+			sp--
+		}
+		if sp >= 7 {
+			if n, ok := parse_tag_count(raw[sp + 1:]); ok {
+				return CommandTag{command: "INSERT", rows_affected: n}, nil
+			}
+		}
+	} else if bytes_eq_str(raw, "BEGIN") {
+		return CommandTag{command: "BEGIN"}, nil
+	} else if bytes_eq_str(raw, "COMMIT") {
+		return CommandTag{command: "COMMIT"}, nil
+	} else if bytes_eq_str(raw, "ROLLBACK") {
+		return CommandTag{command: "ROLLBACK"}, nil
+	}
+	return parse_command_tag(str(raw)), nil
 }
 
 fn parse_command_tag(raw str) CommandTag {

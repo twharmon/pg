@@ -176,9 +176,12 @@ pub type Config struct {
 	pub params            map[str]str
 	// Maximum size in bytes accepted for a single backend protocol message.
 	// 0 defaults to 64 MiB.
-	pub max_message_bytes i64
+	pub max_message_bytes        i64
+	// Maximum number of prepared statements cached per connection.
+	// 0 defaults to 64; a negative value disables statement caching.
+	pub statement_cache_capacity i64
 	// Optional callback invoked for server NoticeResponse messages.
-	pub on_notice         fn(Notice) void
+	pub on_notice                fn(Notice) void
 }
 
 // PoolConfig configures a PostgreSQL connection pool.
@@ -206,9 +209,12 @@ pub type PoolConfig struct {
 	pub params            map[str]str
 	// Maximum size in bytes accepted for a single backend protocol message.
 	// 0 defaults to 64 MiB.
-	pub max_message_bytes i64
+	pub max_message_bytes        i64
+	// Maximum number of prepared statements cached per connection.
+	// 0 defaults to 64; a negative value disables statement caching.
+	pub statement_cache_capacity i64
 	// Optional callback invoked for server NoticeResponse messages.
-	pub on_notice         fn(Notice) void
+	pub on_notice                fn(Notice) void
 	// Maximum total open connections in the pool. 0 defaults to 8.
 	pub max_conns         i64
 	// Minimum connections opened eagerly by `open_pool`. Defaults to 0.
@@ -234,6 +240,7 @@ fn (pc PoolConfig) conn_config() Config {
 		application_name: pc.application_name,
 		params: pc.params,
 		max_message_bytes: pc.max_message_bytes,
+		statement_cache_capacity: pc.statement_cache_capacity,
 		on_notice: pc.on_notice,
 	}
 }

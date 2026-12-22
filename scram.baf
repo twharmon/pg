@@ -135,28 +135,8 @@ fn parse_scram_attrs(msg str) (map[str]str, error) {
 
 // PBKDF2-HMAC-SHA256 (RFC 5802 Hi function).
 fn scram_hi(password []u8, salt []u8, iterations i64) []u8 {
-	salt_block := make([]u8, len(salt) + 4)
-	_ = copy(salt_block, salt)
-	salt_block[len(salt)] = 0
-	salt_block[len(salt) + 1] = 0
-	salt_block[len(salt) + 2] = 0
-	salt_block[len(salt) + 3] = 1
-
-	u := hmac.sum(sha256.new, password, salt_block)
-	subtle.clear(salt_block)
-
-	out := make([]u8, len(u))
-	_ = copy(out, u)
-
-	for i := 2; i <= iterations; i++ {
-		next := hmac.sum(sha256.new, password, u)
-		subtle.clear(u)
-		u = next
-		for j := 0; j < len(out); j++ {
-			out[j] = out[j] ^ u[j]
-		}
-	}
-	subtle.clear(u)
+	out := make([]u8, sha256.size)
+	sha256.pbkdf2(password, salt, iterations, out)
 	return out
 }
 

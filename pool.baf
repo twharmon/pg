@@ -11,6 +11,12 @@ const default_max_conns i64 = 8
 const default_max_conn_idle_ns i64 = 5 * time.minute
 const default_max_conn_lifetime_ns i64 = 1 * time.hour
 
+type pool_waiter struct {
+	wg    sync.WaitGroup
+	conn  *Conn
+	retry bool
+}
+
 // Pool manages a bounded set of PostgreSQL connections shared safely across tasks.
 pub type Pool struct {
 	conn_cfg         Config
@@ -18,10 +24,12 @@ pub type Pool struct {
 	max_conn_idle_ns i64
 	max_conn_life_ns i64
 
-	mu     sync.Mutex
-	idle   []*Conn
-	total  i64
-	closed bool
+	mu        sync.Mutex
+	idle      []*Conn
+	waiters   []*pool_waiter
+	wait_head i64
+	total     i64
+	closed    bool
 }
 
 // open_pool creates a connection pool configured by `cfg`.
@@ -77,14 +85,32 @@ fn (p *Pool) is_expired(c *Conn, now i64) bool {
 	return false
 }
 
+fn (p *Pool) pop_waiter_locked() *pool_waiter {
+	if p.wait_head >= len(p.waiters) {
+		return nil
+	}
+	w := p.waiters[p.wait_head]
+	p.waiters[p.wait_head] = nil
+	p.wait_head++
+	if p.wait_head >= len(p.waiters) {
+		p.waiters = p.waiters[:0]
+		p.wait_head = 0
+	} else if p.wait_head >= 32 && p.wait_head * 2 >= len(p.waiters) {
+		rem := len(p.waiters) - p.wait_head
+		_ = copy(p.waiters[:rem], p.waiters[p.wait_head:])
+		p.waiters = p.waiters[:rem]
+		p.wait_head = 0
+	}
+	return w
+}
+
 fn (p *Pool) acquire() (*Conn, error) {
-	backoff := time.milliseconds(1)
-	max_backoff := time.milliseconds(5)
 	for {
 		try task.check_canceled()
 
 		var stale []*Conn
 		var picked *Conn
+		var waiter *pool_waiter
 		should_dial := false
 
 		p.mu.lock()
@@ -92,10 +118,14 @@ fn (p *Pool) acquire() (*Conn, error) {
 			p.mu.unlock()
 			return nil, err_closed()
 		}
-		now := time.monotonic_now()
+		now := i64(0)
+		if len(p.idle) > 0 && (p.max_conn_idle_ns > 0 || p.max_conn_life_ns > 0) {
+			now = time.monotonic_now()
+		}
 		for len(p.idle) > 0 && picked == nil {
 			last := len(p.idle) - 1
 			c := p.idle[last]
+			p.idle[last] = nil
 			p.idle = p.idle[:last]
 			if c.closed || c.broken || c.busy || c.tx_status != tx_status_idle || p.is_expired(c, now) {
 				p.total--
@@ -107,6 +137,10 @@ fn (p *Pool) acquire() (*Conn, error) {
 		if picked == nil && p.total < p.max_conns {
 			p.total++
 			should_dial = true
+		} else if picked == nil {
+			waiter = &pool_waiter{}
+			waiter.wg.add(1)
+			p.waiters = append(p.waiters, waiter)
 		}
 		p.mu.unlock()
 
@@ -119,22 +153,34 @@ fn (p *Pool) acquire() (*Conn, error) {
 		if should_dial {
 			c, err := connect(p.conn_cfg)
 			if err != nil {
+				var wake *pool_waiter
 				p.mu.lock()
 				p.total--
+				wake = p.pop_waiter_locked()
+				if wake != nil {
+					wake.retry = true
+				}
 				p.mu.unlock()
+				if wake != nil {
+					wake.wg.done()
+				}
 				return nil, err
 			}
 			return c, nil
 		}
 
-		try task.sleep(backoff)
-		if backoff.ns < max_backoff.ns {
-			next := backoff.ns * 2
-			if next > max_backoff.ns {
-				next = max_backoff.ns
+		waiter.wg.wait()
+		if waiter.conn != nil {
+			if err := task.check_canceled(); err != nil {
+				p.release(waiter.conn)
+				return nil, err
 			}
-			backoff = time.nanoseconds(next)
+			return waiter.conn, nil
 		}
+		if waiter.retry {
+			continue
+		}
+		return nil, err_closed()
 	}
 	return nil, err_closed()
 }
@@ -143,36 +189,54 @@ fn (p *Pool) release(c *Conn) void {
 	if c == nil {
 		return
 	}
-	now := time.monotonic_now()
-	c.last_used_ns = now
+	now := i64(0)
+	if p.max_conn_idle_ns > 0 || p.max_conn_life_ns > 0 {
+		now = time.monotonic_now()
+		c.last_used_ns = now
+	}
 
 	discard := false
+	var wake *pool_waiter
 	p.mu.lock()
 	if p.closed || c.closed || c.broken || c.busy || c.tx_status != tx_status_idle || p.is_expired(c, now) {
 		p.total--
 		discard = true
+		wake = p.pop_waiter_locked()
+		if wake != nil {
+			wake.retry = true
+		}
 	} else {
-		p.idle = append(p.idle, c)
+		wake = p.pop_waiter_locked()
+		if wake != nil {
+			wake.conn = c
+		} else {
+			p.idle = append(p.idle, c)
+		}
 	}
 	p.mu.unlock()
 
+	if wake != nil {
+		wake.wg.done()
+	}
 	if discard {
 		_ = c.close()
 	}
 }
 
-// ping acquires a connection, executes `SELECT 1`, and returns it to the pool.
+// ping acquires a connection, sends a lightweight ping, and returns it to the pool.
 pub fn (p *Pool) ping() error {
 	c := try p.acquire()
-	defer p.release(c)
-	return c.ping()
+	err := c.ping()
+	p.release(c)
+	return err
 }
 
 // exec acquires a connection, executes a SQL statement, and releases it.
 pub fn (p *Pool) exec(sql str, args ...any) (CommandTag, error) {
 	c := try p.acquire()
-	defer p.release(c)
-	return c.exec(sql, ...args)
+	tag, err := c.exec(sql, ...args)
+	p.release(c)
+	return tag, err
 }
 
 // query acquires a connection and executes a SQL query.
@@ -188,7 +252,7 @@ pub fn (p *Pool) query(sql str, args ...any) (*Rows, error) {
 		p.release(c)
 		rows.released = true
 	} else {
-		rows.on_release = p.release
+		rows.pool = p
 	}
 	return rows, nil
 }
@@ -207,7 +271,7 @@ pub fn (p *Pool) begin_options(opts TxOptions) (*Tx, error) {
 		p.release(c)
 		return nil, err
 	}
-	tx.on_release = p.release
+	tx.pool = p
 	return tx, nil
 }
 
@@ -255,8 +319,17 @@ pub fn (p *Pool) close() error {
 	to_close := p.idle
 	p.idle = nil
 	p.total -= len(to_close)
+	var to_wake []*pool_waiter
+	if p.wait_head < len(p.waiters) {
+		to_wake = p.waiters[p.wait_head:]
+	}
+	p.waiters = nil
+	p.wait_head = 0
 	p.mu.unlock()
 
+	for _, w := range to_wake {
+		w.wg.done()
+	}
 	var first_err error
 	for _, c := range to_close {
 		if err := c.close(); err != nil && first_err == nil {

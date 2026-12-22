@@ -80,7 +80,7 @@ fn (ms *mock_server) close() void {
 
 fn mock_read_startup(r *wire_reader) (u32, map[str]str, i32, i32, error) {
 	var len_buf [4]u8
-	_, err := io.read_full(r.r, len_buf[:])
+	err := r.read_exact(len_buf[:])
 	if err != nil {
 		return 0, nil, 0, 0, err
 	}
@@ -89,7 +89,7 @@ fn mock_read_startup(r *wire_reader) (u32, map[str]str, i32, i32, error) {
 		return 0, nil, 0, 0, errors.new("mock: bad startup len")
 	}
 	payload := make([]u8, msg_len - 4)
-	_, err = io.read_full(r.r, payload)
+	err = r.read_exact(payload)
 	if err != nil {
 		return 0, nil, 0, 0, err
 	}
@@ -238,13 +238,33 @@ fn mock_send_row_desc_users(conn net.Conn) error {
 	return write_all(conn, b.data)
 }
 
-fn mock_send_data_row(conn net.Conn, vals []str, nulls []bool) error {
+fn mock_send_data_row_fmt(conn net.Conn, vals []str, nulls []bool, oids []u32, fmts []i16) error {
 	var b msg_buf
 	start := b.start_msg(be_data_row)
 	b.write_i16(i16(len(vals)))
 	for i := 0; i < len(vals); i++ {
 		if nulls[i] {
 			b.write_i32(-1)
+			continue
+		}
+		var fmt_code i16
+		if len(fmts) == 1 {
+			fmt_code = fmts[0]
+		} else if i < len(fmts) {
+			fmt_code = fmts[i]
+		}
+		if fmt_code == 1 && i < len(oids) && oids[i] == oid_int8 {
+			n, _ := strconv.parse_i64(vals[i], 10)
+			u := u64(n)
+			b.write_i32(8)
+			b.write_u8(u8(u >> 56))
+			b.write_u8(u8(u >> 48))
+			b.write_u8(u8(u >> 40))
+			b.write_u8(u8(u >> 32))
+			b.write_u8(u8(u >> 24))
+			b.write_u8(u8(u >> 16))
+			b.write_u8(u8(u >> 8))
+			b.write_u8(u8(u))
 		} else {
 			b.write_i32(i32(len(vals[i])))
 			b.write_string(vals[i])
@@ -434,10 +454,13 @@ fn (ms *mock_server) handle_conn(conn net.Conn) error {
 
 	tx_status := tx_status_idle
 	cur_sql := ""
+	stmts := make(map[str]str)
 	has_describe := false
 	is_stmt_describe := false
+	saw_bind := false
 	is_close := false
 	var cur_params []str
+	var cur_res_fmts []i16
 
 	for {
 		kind, payload, rerr := r.read_message()
@@ -447,12 +470,41 @@ fn (ms *mock_server) handle_conn(conn net.Conn) error {
 		switch kind {
 		case msg_terminate:
 			return nil
+		case msg_query:
+			c := cursor{data: payload}
+			q, _ := c.read_cstring()
+			if q == ";" {
+				try mock_send_empty(conn, be_empty_query)
+			} else if strings.has_prefix(q, "BEGIN") {
+				ms.mu.lock()
+				ms.seen_tx_sqls = append(ms.seen_tx_sqls, q)
+				ms.mu.unlock()
+				tx_status = tx_status_in_tx
+				try mock_send_cmd_complete(conn, "BEGIN")
+			} else if q == "COMMIT" {
+				ms.mu.lock()
+				ms.seen_tx_sqls = append(ms.seen_tx_sqls, q)
+				ms.mu.unlock()
+				tx_status = tx_status_idle
+				try mock_send_cmd_complete(conn, "COMMIT")
+			} else if q == "ROLLBACK" {
+				ms.mu.lock()
+				ms.seen_tx_sqls = append(ms.seen_tx_sqls, q)
+				ms.mu.unlock()
+				tx_status = tx_status_idle
+				try mock_send_cmd_complete(conn, "ROLLBACK")
+			} else {
+				try mock_send_cmd_complete(conn, "SELECT 0")
+			}
+			try mock_send_ready(conn, tx_status)
 		case msg_parse:
 			c := cursor{data: payload}
-			_ = try c.read_cstring() // stmt name
+			sname := try c.read_cstring() // stmt name
 			cur_sql = try c.read_cstring()
+			stmts[sname] = cur_sql
 			has_describe = false
 			is_close = false
+			saw_bind = false
 			ms.mu.lock()
 			ms.last_sql = cur_sql
 			if strings.has_prefix(cur_sql, "BEGIN") || cur_sql == "COMMIT" || cur_sql == "ROLLBACK" {
@@ -462,20 +514,42 @@ fn (ms *mock_server) handle_conn(conn net.Conn) error {
 		case msg_describe:
 			c := cursor{data: payload}
 			target := try c.read_u8()
-			_ = try c.read_cstring()
+			sname := try c.read_cstring()
 			has_describe = true
 			if target == 'S' {
+				if mapped, ok := stmts[sname]; ok {
+					cur_sql = mapped
+				}
 				is_stmt_describe = true
 				try mock_send_empty(conn, be_parse_complete)
 				try mock_send_param_desc(conn, []u32{oid_int8})
-				try mock_send_row_desc_users(conn)
+				if cur_sql == "SELECT balance FROM accounts" {
+					var db msg_buf
+					start := db.start_msg(be_row_desc)
+					db.write_i16(1)
+					_ = db.write_cstring("balance")
+					db.write_u32(1)
+					db.write_i16(1)
+					db.write_u32(oid_int8)
+					db.write_i16(8)
+					db.write_i32(-1)
+					db.write_i16(0)
+					db.end_msg(start)
+					try write_all(conn, db.data)
+				} else {
+					try mock_send_row_desc_users(conn)
+				}
 			} else {
 				is_stmt_describe = false
 			}
 		case msg_bind:
 			c := cursor{data: payload}
 			_ = try c.read_cstring() // portal
-			_ = try c.read_cstring() // stmt
+			sname := try c.read_cstring() // stmt
+			if mapped, ok := stmts[sname]; ok {
+				cur_sql = mapped
+			}
+			saw_bind = true
 			nfmt := try c.read_i16()
 			for i := 0; i < i64(nfmt); i++ {
 				_ = try c.read_i16()
@@ -491,6 +565,13 @@ fn (ms *mock_server) handle_conn(conn net.Conn) error {
 					cur_params = append(cur_params, "<NULL>")
 				}
 			}
+			cur_res_fmts = nil
+			if c.remaining() >= 2 {
+				nres := try c.read_i16()
+				for i := 0; i < i64(nres); i++ {
+					cur_res_fmts = append(cur_res_fmts, try c.read_i16())
+				}
+			}
 		case msg_close:
 			is_close = true
 		case msg_execute:
@@ -501,22 +582,31 @@ fn (ms *mock_server) handle_conn(conn net.Conn) error {
 				_ = task.sleep(time.milliseconds(300))
 			}
 		case msg_sync:
-			if is_close {
+			if is_close && !saw_bind {
 				try mock_send_empty(conn, be_close_complete)
 				try mock_send_ready(conn, tx_status)
 				is_close = false
 				continue
 			}
-			if is_stmt_describe {
+			if is_close {
+				try mock_send_empty(conn, be_close_complete)
+				is_close = false
+			}
+			if is_stmt_describe && !saw_bind {
 				is_stmt_describe = false
 				has_describe = false
 				try mock_send_ready(conn, tx_status)
 				continue
 			}
-			try mock_send_empty(conn, be_parse_complete)
+			if !is_stmt_describe {
+				try mock_send_empty(conn, be_parse_complete)
+			}
 			try mock_send_empty(conn, be_bind_complete)
 			if cur_sql == "SELECT DUP" {
 				try mock_send_error(conn, "23505", "duplicate key value violates unique constraint", "users_email_key", "Key (email)=(dup@example.com) already exists.")
+				is_stmt_describe = false
+				has_describe = false
+				saw_bind = false
 				try mock_send_ready(conn, tx_status)
 				continue
 			}
@@ -532,17 +622,17 @@ fn (ms *mock_server) handle_conn(conn net.Conn) error {
 				tx_status = tx_status_idle
 				try mock_send_cmd_complete(conn, "ROLLBACK")
 			} else if cur_sql == "SELECT 1" {
-				if has_describe {
+				if has_describe && !is_stmt_describe {
 					try mock_send_row_desc_users(conn)
 				}
 				try mock_send_cmd_complete(conn, "SELECT 1")
 			} else if cur_sql == "SELECT EMPTY" {
-				if has_describe {
+				if has_describe && !is_stmt_describe {
 					try mock_send_row_desc_users(conn)
 				}
 				try mock_send_cmd_complete(conn, "SELECT 0")
 			} else if cur_sql == "SELECT balance FROM accounts" {
-				if has_describe {
+				if has_describe && !is_stmt_describe {
 					var db msg_buf
 					start := db.start_msg(be_row_desc)
 					db.write_i16(1)
@@ -556,19 +646,21 @@ fn (ms *mock_server) handle_conn(conn net.Conn) error {
 					db.end_msg(start)
 					try write_all(conn, db.data)
 				}
-				try mock_send_data_row(conn, []str{"250"}, []bool{false})
+				try mock_send_data_row_fmt(conn, []str{"250"}, []bool{false}, []u32{oid_int8}, cur_res_fmts)
 				try mock_send_cmd_complete(conn, "SELECT 1")
 			} else if cur_sql == "SELECT user_id, name, bio FROM users" {
-				if has_describe {
+				if has_describe && !is_stmt_describe {
 					try mock_send_row_desc_users(conn)
 				}
-				try mock_send_data_row(conn, []str{"1", "alice", "hi"}, []bool{false, false, false})
-				try mock_send_data_row(conn, []str{"2", "bob", ""}, []bool{false, false, true})
+				try mock_send_data_row_fmt(conn, []str{"1", "alice", "hi"}, []bool{false, false, false}, []u32{oid_int8, oid_text, oid_text}, cur_res_fmts)
+				try mock_send_data_row_fmt(conn, []str{"2", "bob", ""}, []bool{false, false, true}, []u32{oid_int8, oid_text, oid_text}, cur_res_fmts)
 				try mock_send_cmd_complete(conn, "SELECT 2")
 			} else {
 				try mock_send_cmd_complete(conn, "SELECT 0")
 			}
 			has_describe = false
+			is_stmt_describe = false
+			saw_bind = false
 			try mock_send_ready(conn, tx_status)
 		default:
 			// Ignore.

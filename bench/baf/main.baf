@@ -1,0 +1,398 @@
+import (
+	"fmt"
+	"os"
+	pg "github.com/twharmon/pg"
+	"slices"
+	"strconv"
+	"strings"
+	"task"
+	"time"
+)
+
+const seed_row_count i64 = 1000
+const sql_update str = "UPDATE pg_bench_users SET score = $1, active = $2 WHERE id = $3"
+const sql_select_1 str = "SELECT id, name, bio, score, active FROM pg_bench_users WHERE id = $1"
+const sql_select_many str = "SELECT id, name, bio, score, active FROM pg_bench_users WHERE id <= $1 ORDER BY id"
+
+fn hash_mask() u64 {
+	return (u64(0x7fffffff) << u64(32)) | u64(0xffffffff)
+}
+
+fn mix_row(id i64, name str, has_bio bool, bio str, score f64, active bool) u64 {
+	mask := hash_mask()
+	h := u64(id) * u64(2654435761)
+	h = h ^ (u64(len(name)) * u64(2246822519))
+	if has_bio {
+		h = h ^ (u64(len(bio) + 1) * u64(3266489917))
+	}
+	q := u64(i64(score * 4.0))
+	h = h ^ (q * u64(668265263))
+	if active {
+		h = h ^ u64(374761393)
+	}
+	return h & mask
+}
+
+fn parse_ssl_mode(s str) pg.SSLMode {
+	switch s {
+	case "disable":
+		return .disable
+	case "allow":
+		return .allow
+	case "prefer":
+		return .prefer
+	case "require":
+		return .require
+	case "verify-ca", "verify_ca":
+		return .verify_ca
+	case "verify-full", "verify_full":
+		return .verify_full
+	default:
+		return .disable
+	}
+}
+
+fn max_i64(a i64, b i64) i64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+fn min_i64(a i64, b i64) i64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+fn scan_rows_checksum(rows *pg.Rows) (u64, i64, error) {
+	defer rows.close()
+	mask := hash_mask()
+	sum := u64(0)
+	count := i64(0)
+	for rows.next() {
+		var id i64
+		var name str
+		var bio pg.Option<str>
+		var score f64
+		var active bool
+		try rows.scan(&id, &name, &bio, &score, &active)
+		has_bio := bio.is_some()
+		bio_str := bio.unwrap_or("")
+		sum = (sum + mix_row(id, name, has_bio, bio_str, score, active)) & mask
+		count++
+	}
+	if err := rows.err(); err != nil {
+		return 0, 0, err
+	}
+	return sum, count, nil
+}
+
+fn emit_result(name str, iters i64, total_ops i64, elapsed_ns i64, lats []i64, checksum u64) void {
+	slices.sort_func<i64>(lats, (a i64, b i64) i64 => {
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
+		return 0
+	})
+	p50_us := 0.0
+	p99_us := 0.0
+	if len(lats) > 0 {
+		idx50 := (len(lats) * 50) / 100
+		p50_us = f64(lats[idx50]) / 1000.0
+		idx99 := (len(lats) * 99) / 100
+		if idx99 >= len(lats) {
+			idx99 = len(lats) - 1
+		}
+		p99_us = f64(lats[idx99]) / 1000.0
+	}
+	ops_per_sec := f64(total_ops) * 1000000000.0 / f64(elapsed_ns)
+	ns_per_op := elapsed_ns / total_ops
+	masked := i64(checksum & hash_mask())
+	fmt.printf(
+		"{\"case\":\"%s\",\"driver\":\"baf\",\"iters\":%d,\"total_ops\":%d,\"elapsed_ns\":%d,\"ops_per_sec\":%.2f,\"ns_per_op\":%d,\"p50_us\":%.3f,\"p99_us\":%.3f,\"checksum\":%d}\n",
+		name, iters, total_ops, elapsed_ns, ops_per_sec, ns_per_op, p50_us, p99_us, masked,
+	)
+}
+
+fn run_single(name str, iters i64, warmup i64, step fn(i64) (u64, error)) error {
+	mask := hash_mask()
+	for i := i64(0); i < warmup; i++ {
+		_ = try step(i)
+	}
+	lats := make([]i64, iters)
+	sum := u64(0)
+	t_start := time.monotonic_now()
+	for i := i64(0); i < iters; i++ {
+		t0 := time.monotonic_now()
+		h := try step(i)
+		lats[i] = time.monotonic_now() - t0
+		sum = (sum + h) & mask
+	}
+	elapsed := time.monotonic_now() - t_start
+	emit_result(name, iters, iters, elapsed, lats, sum)
+	return nil
+}
+
+fn run_pool_case(
+	name str,
+	cfg pg.PoolConfig,
+	workers i64,
+	iters_per_worker i64,
+	warmup i64,
+) error {
+	pool := try pg.open_pool(cfg)
+	defer pool.close()
+
+	for i := i64(0); i < warmup; i++ {
+		rows := try pool.query(sql_select_1, (i % seed_row_count) + 1)
+		_, _ = try scan_rows_checksum(rows)
+	}
+
+	mask := hash_mask()
+	per_worker_lats := make([][]i64, workers)
+	per_worker_sums := make([]u64, workers)
+	for w := i64(0); w < workers; w++ {
+		per_worker_lats[w] = make([]i64, iters_per_worker)
+	}
+
+	t_start := time.monotonic_now()
+	err := task.scope((s task.Scope) error => {
+		for w := i64(0); w < workers; w++ {
+			wid := w
+			s.spawn(() error => {
+				lats := per_worker_lats[wid]
+				sum := u64(0)
+				for i := i64(0); i < iters_per_worker; i++ {
+					id := ((wid * iters_per_worker + i) % seed_row_count) + 1
+					t0 := time.monotonic_now()
+					rows := try pool.query(sql_select_1, id)
+					h, _ := try scan_rows_checksum(rows)
+					lats[i] = time.monotonic_now() - t0
+					sum = (sum + h) & mask
+				}
+				per_worker_sums[wid] = sum
+				return nil
+			})
+		}
+		return nil
+	})
+	elapsed := time.monotonic_now() - t_start
+	if err != nil {
+		return err
+	}
+
+	total_ops := workers * iters_per_worker
+	all_lats := make([]i64, 0, total_ops)
+	total_sum := u64(0)
+	for w := i64(0); w < workers; w++ {
+		all_lats = append(all_lats, ...per_worker_lats[w])
+		total_sum = (total_sum + per_worker_sums[w]) & mask
+	}
+	emit_result(name, iters_per_worker, total_ops, elapsed, all_lats, total_sum)
+	return nil
+}
+
+fn want_case(filter map[str]bool, name str) bool {
+	if len(filter) == 0 {
+		return true
+	}
+	v, ok := filter[name]
+	return ok && v
+}
+
+fn main() error {
+	host := "127.0.0.1"
+	port := i64(5432)
+	user := "postgres"
+	password := ""
+	database := "postgres"
+	ssl_mode_str := "disable"
+	iters := i64(2000)
+	warmup := i64(100)
+	pool_max := i64(8)
+	cases_arg := "all"
+
+	args := os.args()
+	for i := i64(1); i < len(args); i++ {
+		arg := args[i]
+		val := ""
+		if i + 1 < len(args) {
+			val = args[i + 1]
+		}
+		switch arg {
+		case "--host":
+			host = val
+			i++
+		case "--port":
+			port = try strconv.atoi(val)
+			i++
+		case "--user":
+			user = val
+			i++
+		case "--password":
+			password = val
+			i++
+		case "--database":
+			database = val
+			i++
+		case "--sslmode":
+			ssl_mode_str = val
+			i++
+		case "--iters":
+			iters = try strconv.atoi(val)
+			i++
+		case "--warmup":
+			warmup = try strconv.atoi(val)
+			i++
+		case "--pool-max":
+			pool_max = try strconv.atoi(val)
+			i++
+		case "--cases":
+			cases_arg = val
+			i++
+		default:
+			// Ignore unrecognized flags.
+		}
+	}
+
+	filter := make(map[str]bool)
+	if cases_arg != "" && cases_arg != "all" {
+		parts := strings.split(cases_arg, ",")
+		for _, p := range parts {
+			t := strings.trim_space(p)
+			if t != "" {
+				filter[t] = true
+			}
+		}
+	}
+
+	ssl_mode := parse_ssl_mode(ssl_mode_str)
+	cfg := pg.Config{
+		host: host,
+		port: port,
+		user: user,
+		password: password,
+		database: database,
+		ssl_mode: ssl_mode,
+	}
+
+	conn := try pg.connect(cfg)
+	defer conn.close()
+
+	if want_case(filter, "ping") {
+		try run_single("ping", iters, warmup, (i i64) (u64, error) => {
+			try conn.ping()
+			return u64(1), nil
+		})
+	}
+
+	if want_case(filter, "exec_update") {
+		try run_single("exec_update", iters, warmup, (i i64) (u64, error) => {
+			id := (i % seed_row_count) + 1
+			score := f64(id) * 1.25 + 0.5
+			tag := try conn.exec(sql_update, score, (id % 2) == 1, id)
+			return u64(tag.rows_affected), nil
+		})
+	}
+
+	if want_case(filter, "query_1row") {
+		try run_single("query_1row", iters, warmup, (i i64) (u64, error) => {
+			rows := try conn.query(sql_select_1, (i % seed_row_count) + 1)
+			h, _ := try scan_rows_checksum(rows)
+			return h, nil
+		})
+	}
+
+	if want_case(filter, "prep_1row") {
+		stmt := try conn.prepare(sql_select_1)
+		defer stmt.close()
+		try run_single("prep_1row", iters, warmup, (i i64) (u64, error) => {
+			rows := try stmt.query((i % seed_row_count) + 1)
+			h, _ := try scan_rows_checksum(rows)
+			return h, nil
+		})
+	}
+
+	many_iters := max_i64(200, iters / 5)
+	if want_case(filter, "query_100rows") {
+		try run_single("query_100rows", many_iters, min_i64(warmup, 20), (i i64) (u64, error) => {
+			rows := try conn.query(sql_select_many, i64(100))
+			h, _ := try scan_rows_checksum(rows)
+			return h, nil
+		})
+	}
+
+	if want_case(filter, "prep_100rows") || want_case(filter, "prep_1000rows") {
+		stmt_many := try conn.prepare(sql_select_many)
+		defer stmt_many.close()
+
+		if want_case(filter, "prep_100rows") {
+			try run_single("prep_100rows", many_iters, min_i64(warmup, 20), (i i64) (u64, error) => {
+				rows := try stmt_many.query(i64(100))
+				h, _ := try scan_rows_checksum(rows)
+				return h, nil
+			})
+		}
+
+		big_iters := max_i64(100, iters / 10)
+		if want_case(filter, "prep_1000rows") {
+			try run_single("prep_1000rows", big_iters, min_i64(warmup, 10), (i i64) (u64, error) => {
+				rows := try stmt_many.query(i64(1000))
+				h, _ := try scan_rows_checksum(rows)
+				return h, nil
+			})
+		}
+	}
+
+	if want_case(filter, "tx_exec") {
+		tx_iters := max_i64(200, iters / 2)
+		try run_single("tx_exec", tx_iters, min_i64(warmup, 50), (i i64) (u64, error) => {
+			affected := u64(0)
+			id := (i % seed_row_count) + 1
+			score := f64(id) * 1.25 + 0.5
+			try conn.with_tx((tx *pg.Tx) error => {
+				tag := try tx.exec(sql_update, score, (id % 2) == 1, id)
+				affected = u64(tag.rows_affected)
+				return nil
+			})
+			return affected, nil
+		})
+	}
+
+	pcfg := pg.PoolConfig{
+		host: host,
+		port: port,
+		user: user,
+		password: password,
+		database: database,
+		ssl_mode: ssl_mode,
+		max_conns: pool_max,
+		min_conns: pool_max,
+	}
+
+	if want_case(filter, "pool_1row_c1") {
+		try run_pool_case("pool_1row_c1", pcfg, 1, iters, warmup)
+	}
+	if want_case(filter, "pool_1row_c8") {
+		try run_pool_case("pool_1row_c8", pcfg, 8, max_i64(200, iters / 2), min_i64(warmup, 50))
+	}
+	if want_case(filter, "pool_1row_c32") {
+		try run_pool_case("pool_1row_c32", pcfg, 32, max_i64(100, iters / 8), min_i64(warmup, 50))
+	}
+
+	if want_case(filter, "connect_close") {
+		cc_iters := max_i64(50, min_i64(300, iters / 10))
+		try run_single("connect_close", cc_iters, 5, (i i64) (u64, error) => {
+			c := try pg.connect(cfg)
+			try c.close()
+			return u64(1), nil
+		})
+	}
+
+	return nil
+}

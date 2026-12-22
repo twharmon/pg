@@ -15,31 +15,50 @@ import (
 
 const default_port i64 = 5432
 const default_connect_timeout_ns i64 = 10 * time.second
+const default_stmt_cache_cap i64 = 64
 
 const tx_status_idle u8 = 'I'
 const tx_status_in_tx u8 = 'T'
 const tx_status_failed u8 = 'E'
 
+type cached_stmt struct {
+	sql         str
+	name        str
+	params      []u32
+	cols        []ColumnDesc
+	result_fmts []i16
+	result_cols []ColumnDesc
+	has_cols    bool
+	last_used   i64
+}
+
 // Conn represents a single PostgreSQL TCP (or TLS) connection.
 // A Conn is not safe for concurrent use by multiple tasks; use `*Pool` instead.
 pub type Conn struct {
-	net_conn      net.Conn
-	tls_state     *tls.ConnectionState
-	reader        wire_reader
-	wbuf          msg_buf
-	server_params map[str]str
-	pid           i32
-	secret_key    i32
-	tx_status     u8
-	host          str
-	port          i64
-	created_ns    i64
-	last_used_ns  i64
-	next_stmt_id  i64
-	busy          bool
-	closed        bool
-	broken        bool
-	on_notice     fn(Notice) void
+	net_conn       net.Conn
+	tls_state      *tls.ConnectionState
+	reader         wire_reader
+	wbuf           msg_buf
+	pbuf           bind_scratch
+	row_fields     []data_field
+	server_params  map[str]str
+	stmt_cache     map[str]*cached_stmt
+	last_stmt      *cached_stmt
+	stmt_cache_cap i64
+	stmt_use_seq   i64
+	pending_closes []str
+	pid            i32
+	secret_key     i32
+	tx_status      u8
+	host           str
+	port           i64
+	created_ns     i64
+	last_used_ns   i64
+	next_stmt_id   i64
+	busy           bool
+	closed         bool
+	broken         bool
+	on_notice      fn(Notice) void
 }
 
 fn format_dial_addr(host str, port i64) str {
@@ -140,12 +159,19 @@ fn dial_and_startup(cfg Config, attempt_ssl bool) (*Conn, error) {
 		}
 	}
 
+	cache_cap := cfg.statement_cache_capacity
+	if cache_cap == 0 {
+		cache_cap = default_stmt_cache_cap
+	} else if cache_cap < 0 {
+		cache_cap = 0
+	}
 	now := time.monotonic_now()
 	conn := &Conn{
 		net_conn: transport,
 		tls_state: tls_state,
 		reader: reader,
 		server_params: make(map[str]str),
+		stmt_cache_cap: cache_cap,
 		tx_status: tx_status_idle,
 		host: cfg.host,
 		port: cfg.port,
@@ -403,20 +429,189 @@ fn (c *Conn) write_msg(data []u8) error {
 	return nil
 }
 
-// ping verifies that the connection is alive and ready for queries.
+fn (c *Conn) is_cacheable_sql(sql str) bool {
+	return c.stmt_cache_cap > 0 && sql != "" && strings.index_byte(sql, ';') < 0
+}
+
+fn (c *Conn) lookup_cached_stmt(sql str) *cached_stmt {
+	if c.stmt_cache_cap <= 0 || c.stmt_cache == nil {
+		return nil
+	}
+	if c.last_stmt != nil && c.last_stmt.sql == sql {
+		c.stmt_use_seq++
+		c.last_stmt.last_used = c.stmt_use_seq
+		return c.last_stmt
+	}
+	st, ok := c.stmt_cache[sql]
+	if !ok {
+		return nil
+	}
+	c.stmt_use_seq++
+	st.last_used = c.stmt_use_seq
+	c.last_stmt = st
+	return st
+}
+
+fn (c *Conn) store_cached_stmt(st *cached_stmt) void {
+	if c.stmt_cache_cap <= 0 {
+		return
+	}
+	if c.stmt_cache == nil {
+		c.stmt_cache = make(map[str]*cached_stmt)
+	}
+	if _, exists := c.stmt_cache[st.sql]; !exists && len(c.stmt_cache) >= c.stmt_cache_cap {
+		var victim_sql str
+		var victim_name str
+		victim_seq := c.stmt_use_seq + 1
+		found := false
+		for k, v := range c.stmt_cache {
+			if !found || v.last_used < victim_seq {
+				victim_sql = k
+				victim_name = v.name
+				victim_seq = v.last_used
+				found = true
+			}
+		}
+		if found {
+			delete(c.stmt_cache, victim_sql)
+			if c.last_stmt != nil && c.last_stmt.sql == victim_sql {
+				c.last_stmt = nil
+			}
+			c.pending_closes = append(c.pending_closes, victim_name)
+		}
+	}
+	c.stmt_use_seq++
+	st.last_used = c.stmt_use_seq
+	c.stmt_cache[st.sql] = st
+	c.last_stmt = st
+}
+
+fn (c *Conn) maybe_evict_stmt(sql str, err error) void {
+	pg_err, ok := errors.as<*Error>(err)
+	if !ok || c.stmt_cache == nil {
+		return
+	}
+	code := pg_err.code
+	if code == "26000" {
+		// Statement already absent on server; drop locally without Close.
+		delete(c.stmt_cache, sql)
+		if c.last_stmt != nil && c.last_stmt.sql == sql {
+			c.last_stmt = nil
+		}
+		return
+	}
+	if code == "0A000" || code == "42P01" || code == "42703" {
+		if st, exists := c.stmt_cache[sql]; exists {
+			delete(c.stmt_cache, sql)
+			if c.last_stmt != nil && c.last_stmt.sql == sql {
+				c.last_stmt = nil
+			}
+			c.pending_closes = append(c.pending_closes, st.name)
+		}
+	}
+}
+
+fn (c *Conn) append_pending_closes() void {
+	if len(c.pending_closes) == 0 {
+		return
+	}
+	for _, name := range c.pending_closes {
+		_ = append_close_msg(&c.wbuf, 'S', name)
+	}
+	c.pending_closes = c.pending_closes[:0]
+}
+
+fn copy_oids(src []u32) []u32 {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]u32, len(src))
+	_ = copy(out, src)
+	return out
+}
+
+var ping_query_msg [7]u8 = [7]u8{'Q', 0, 0, 0, 6, ';', 0}
+var begin_query_msg [11]u8 = [11]u8{'Q', 0, 0, 0, 10, 'B', 'E', 'G', 'I', 'N', 0}
+var commit_query_msg [12]u8 = [12]u8{'Q', 0, 0, 0, 11, 'C', 'O', 'M', 'M', 'I', 'T', 0}
+var rollback_query_msg [14]u8 = [14]u8{'Q', 0, 0, 0, 13, 'R', 'O', 'L', 'L', 'B', 'A', 'C', 'K', 0}
+
+fn (c *Conn) exec_simple_msg(msg []u8) (CommandTag, error) {
+	try c.check_ready()
+	c.busy = true
+	if err := c.write_msg(msg); err != nil {
+		c.busy = false
+		return CommandTag{}, err
+	}
+	return c.drain_exec()
+}
+
+// ping verifies that the connection is alive and ready for queries using a
+// lightweight empty simple query (';') to avoid server-side parse and planning.
 pub fn (c *Conn) ping() error {
-	_, err := c.exec("SELECT 1")
+	_, err := c.exec_simple_msg(ping_query_msg[:])
 	return err
 }
 
 // exec runs a SQL statement using the extended query protocol and returns its CommandTag.
 pub fn (c *Conn) exec(sql str, args ...any) (CommandTag, error) {
 	try c.check_ready()
-	params, oids := try encode_params(args)
+	st := c.lookup_cached_stmt(sql)
+	if st != nil {
+		if len(args) > 0 {
+			try c.pbuf.encode_args(args, st.params)
+		} else {
+			c.pbuf.reset()
+		}
+		c.wbuf.reset()
+		c.append_pending_closes()
+		try append_bind_scratch_msg(&c.wbuf, "", st.name, &c.pbuf, nil)
+		try append_execute_msg(&c.wbuf, "", 0)
+		append_sync_msg(&c.wbuf)
 
+		c.busy = true
+		if err := c.write_msg(c.wbuf.data); err != nil {
+			c.busy = false
+			return CommandTag{}, err
+		}
+		tag, err := c.drain_exec()
+		if err != nil {
+			c.maybe_evict_stmt(sql, err)
+		}
+		return tag, err
+	}
+
+	try c.pbuf.encode_args(args, nil)
 	c.wbuf.reset()
-	try append_parse_msg(&c.wbuf, "", sql, oids)
-	try append_bind_msg(&c.wbuf, "", "", params, nil)
+	c.append_pending_closes()
+	if c.is_cacheable_sql(sql) {
+		c.next_stmt_id++
+		name := "baf_pg_c_" + strconv.itoa(c.next_stmt_id)
+		saved_oids := copy_oids(c.pbuf.oids)
+		try append_parse_msg(&c.wbuf, name, sql, c.pbuf.oids)
+		try append_bind_scratch_msg(&c.wbuf, "", name, &c.pbuf, nil)
+		try append_execute_msg(&c.wbuf, "", 0)
+		append_sync_msg(&c.wbuf)
+
+		c.busy = true
+		if err := c.write_msg(c.wbuf.data); err != nil {
+			c.busy = false
+			return CommandTag{}, err
+		}
+		tag, parsed_ok, err := c.drain_exec_track_parse()
+		if err == nil && parsed_ok {
+			c.store_cached_stmt(&cached_stmt{
+				sql: sql,
+				name: name,
+				params: saved_oids,
+			})
+		} else if parsed_ok {
+			c.pending_closes = append(c.pending_closes, name)
+		}
+		return tag, err
+	}
+
+	try append_parse_msg(&c.wbuf, "", sql, c.pbuf.oids)
+	try append_bind_scratch_msg(&c.wbuf, "", "", &c.pbuf, nil)
 	try append_execute_msg(&c.wbuf, "", 0)
 	append_sync_msg(&c.wbuf)
 
@@ -429,25 +624,33 @@ pub fn (c *Conn) exec(sql str, args ...any) (CommandTag, error) {
 }
 
 fn (c *Conn) drain_exec() (CommandTag, error) {
-	defer c.clear_busy()
+	tag, _, err := c.drain_exec_track_parse()
+	return tag, err
+}
+
+fn (c *Conn) drain_exec_track_parse() (CommandTag, bool, error) {
 	var tag CommandTag
 	var first_err error
+	parsed_ok := false
 	for {
 		kind, payload, err := c.read_msg()
 		if err != nil {
-			return tag, err
+			c.busy = false
+			return tag, parsed_ok, err
 		}
 		switch kind {
-		case be_parse_complete, be_bind_complete, be_close_complete, be_no_data, be_empty_query, be_data_row, be_portal_suspended:
+		case be_parse_complete:
+			parsed_ok = true
+		case be_bind_complete, be_close_complete, be_no_data, be_empty_query, be_data_row, be_portal_suspended:
 		// Ignore.
 		case be_command_complete:
-			cur := cursor{data: payload}
-			raw, rerr := cur.read_cstring()
+			ctag, rerr := parse_command_tag_bytes(payload)
 			if rerr != nil {
 				c.broken = true
-				return tag, rerr
+				c.busy = false
+				return tag, parsed_ok, rerr
 			}
-			tag = parse_command_tag(raw)
+			tag = ctag
 		case be_param_status:
 			k, v, perr := parse_param_status(payload)
 			if perr == nil {
@@ -464,32 +667,97 @@ fn (c *Conn) drain_exec() (CommandTag, error) {
 		case be_ready:
 			if len(payload) < 1 {
 				c.broken = true
-				return tag, protocol_error("truncated ReadyForQuery")
+				c.busy = false
+				return tag, parsed_ok, protocol_error("truncated ReadyForQuery")
 			}
 			c.tx_status = payload[0]
-			c.last_used_ns = time.monotonic_now()
-			return tag, first_err
+			c.busy = false
+			return tag, parsed_ok, first_err
 		default:
 			c.broken = true
-			return tag, protocol_error("unexpected message during exec")
+			c.busy = false
+			return tag, parsed_ok, protocol_error("unexpected message during exec")
 		}
 	}
-	return tag, first_err
-}
-
-fn (c *Conn) clear_busy() void {
 	c.busy = false
+	return tag, parsed_ok, first_err
 }
 
 // query runs a SQL query using the extended query protocol and returns streaming Rows.
 // Call `rows.close()` when finished to release the connection.
 pub fn (c *Conn) query(sql str, args ...any) (*Rows, error) {
 	try c.check_ready()
-	params, oids := try encode_params(args)
+	st := c.lookup_cached_stmt(sql)
+	if st != nil && st.has_cols {
+		if len(args) > 0 {
+			try c.pbuf.encode_args(args, st.params)
+		} else {
+			c.pbuf.reset()
+		}
+		c.wbuf.reset()
+		c.append_pending_closes()
+		try append_bind_scratch_msg(&c.wbuf, "", st.name, &c.pbuf, st.result_fmts)
+		try append_execute_msg(&c.wbuf, "", 0)
+		append_sync_msg(&c.wbuf)
 
+		c.busy = true
+		if err := c.write_msg(c.wbuf.data); err != nil {
+			c.busy = false
+			return nil, err
+		}
+		rows, err := c.read_query_head(st.result_cols, true)
+		if err != nil {
+			c.maybe_evict_stmt(sql, err)
+		}
+		return rows, err
+	}
+
+	if st != nil {
+		// Statement was previously prepared by exec(); describe it once to cache column metadata.
+		try c.pbuf.encode_args(args, st.params)
+		c.wbuf.reset()
+		c.append_pending_closes()
+		try append_describe_msg(&c.wbuf, 'S', st.name)
+		try append_bind_scratch_msg(&c.wbuf, "", st.name, &c.pbuf, nil)
+		try append_execute_msg(&c.wbuf, "", 0)
+		append_sync_msg(&c.wbuf)
+
+		c.busy = true
+		if err := c.write_msg(c.wbuf.data); err != nil {
+			c.busy = false
+			return nil, err
+		}
+		return c.read_query_head_cache(st, true)
+	}
+
+	try c.pbuf.encode_args(args, nil)
 	c.wbuf.reset()
-	try append_parse_msg(&c.wbuf, "", sql, oids)
-	try append_bind_msg(&c.wbuf, "", "", params, nil)
+	c.append_pending_closes()
+	if c.is_cacheable_sql(sql) {
+		c.next_stmt_id++
+		name := "baf_pg_c_" + strconv.itoa(c.next_stmt_id)
+		saved_oids := copy_oids(c.pbuf.oids)
+		try append_parse_msg(&c.wbuf, name, sql, c.pbuf.oids)
+		try append_describe_msg(&c.wbuf, 'S', name)
+		try append_bind_scratch_msg(&c.wbuf, "", name, &c.pbuf, nil)
+		try append_execute_msg(&c.wbuf, "", 0)
+		append_sync_msg(&c.wbuf)
+
+		c.busy = true
+		if err := c.write_msg(c.wbuf.data); err != nil {
+			c.busy = false
+			return nil, err
+		}
+		new_st := &cached_stmt{
+			sql: sql,
+			name: name,
+			params: saved_oids,
+		}
+		return c.read_query_head_cache(new_st, false)
+	}
+
+	try append_parse_msg(&c.wbuf, "", sql, c.pbuf.oids)
+	try append_bind_scratch_msg(&c.wbuf, "", "", &c.pbuf, nil)
 	try append_describe_msg(&c.wbuf, 'P', "")
 	try append_execute_msg(&c.wbuf, "", 0)
 	append_sync_msg(&c.wbuf)
@@ -500,6 +768,124 @@ pub fn (c *Conn) query(sql str, args ...any) (*Rows, error) {
 		return nil, err
 	}
 	return c.read_query_head(nil, false)
+}
+
+fn (c *Conn) read_query_head_cache(st *cached_stmt, already_cached bool) (*Rows, error) {
+	var cols []ColumnDesc
+	var first_err error
+	parsed_ok := already_cached
+	described_ok := false
+	for {
+		kind, payload, err := c.read_msg()
+		if err != nil {
+			c.busy = false
+			return nil, err
+		}
+		switch kind {
+		case be_parse_complete:
+			parsed_ok = true
+		case be_close_complete:
+		// Ignore pipelined eviction close.
+		case be_param_desc:
+			oids, perr := parse_param_description(payload)
+			if perr != nil {
+				c.broken = true
+				c.busy = false
+				return nil, perr
+			}
+			st.params = oids
+		case be_row_desc:
+			parsed, perr := parse_row_description(payload)
+			if perr != nil {
+				c.broken = true
+				c.busy = false
+				return nil, perr
+			}
+			cols = parsed
+			rfmts, rcols := build_result_formats(parsed)
+			st.cols = parsed
+			st.result_fmts = rfmts
+			st.result_cols = rcols
+			st.has_cols = true
+			described_ok = true
+		case be_no_data:
+			st.cols = nil
+			st.result_fmts = nil
+			st.result_cols = nil
+			st.has_cols = true
+			described_ok = true
+		case be_bind_complete:
+			if first_err == nil && parsed_ok && described_ok {
+				if !already_cached {
+					c.store_cached_stmt(st)
+				}
+				return &Rows{conn: c, cols: cols}, nil
+			}
+		case be_command_complete:
+			ctag, rerr := parse_command_tag_bytes(payload)
+			var tag CommandTag
+			if rerr == nil {
+				tag = ctag
+			}
+			rows := &Rows{conn: c, cols: cols, cmd_tag: tag}
+			if err := c.drain_to_ready_into(rows); err != nil {
+				c.busy = false
+				return nil, err
+			}
+			rows.done = true
+			c.busy = false
+			if first_err == nil && parsed_ok && described_ok && !already_cached {
+				c.store_cached_stmt(st)
+			} else if !already_cached && parsed_ok {
+				c.pending_closes = append(c.pending_closes, st.name)
+			}
+			return rows, nil
+		case be_empty_query:
+			rows := &Rows{conn: c, cols: cols}
+			if err := c.drain_to_ready_into(rows); err != nil {
+				c.busy = false
+				return nil, err
+			}
+			rows.done = true
+			c.busy = false
+			return rows, nil
+		case be_param_status:
+			k, v, perr := parse_param_status(payload)
+			if perr == nil {
+				c.server_params[k] = v
+			}
+		case be_notice:
+			if c.on_notice != nil {
+				c.on_notice(notice_from_error(parse_error_fields(payload)))
+			}
+		case be_error:
+			if first_err == nil {
+				first_err = parse_error_fields(payload)
+			}
+		case be_ready:
+			if len(payload) >= 1 {
+				c.tx_status = payload[0]
+			}
+			c.busy = false
+			if first_err != nil {
+				if already_cached {
+					c.maybe_evict_stmt(st.sql, first_err)
+				} else if parsed_ok {
+					c.pending_closes = append(c.pending_closes, st.name)
+				}
+				return nil, first_err
+			}
+			if parsed_ok && described_ok && !already_cached {
+				c.store_cached_stmt(st)
+			}
+			return &Rows{conn: c, cols: cols, done: true}, nil
+		default:
+			c.broken = true
+			c.busy = false
+			return nil, protocol_error("unexpected message reading query header")
+		}
+	}
+	return nil, nil
 }
 
 fn (c *Conn) read_query_head(preset_cols []ColumnDesc, has_preset_cols bool) (*Rows, error) {
@@ -515,7 +901,7 @@ fn (c *Conn) read_query_head(preset_cols []ColumnDesc, has_preset_cols bool) (*R
 			return nil, err
 		}
 		switch kind {
-		case be_parse_complete:
+		case be_parse_complete, be_close_complete:
 		// Continue.
 		case be_bind_complete:
 			if has_preset_cols {
@@ -532,11 +918,10 @@ fn (c *Conn) read_query_head(preset_cols []ColumnDesc, has_preset_cols bool) (*R
 		case be_no_data:
 			return &Rows{conn: c}, nil
 		case be_command_complete:
-			cur := cursor{data: payload}
-			raw, rerr := cur.read_cstring()
+			ctag, rerr := parse_command_tag_bytes(payload)
 			var tag CommandTag
 			if rerr == nil {
-				tag = parse_command_tag(raw)
+				tag = ctag
 			}
 			rows := &Rows{conn: c, cols: cols, cmd_tag: tag}
 			if err := c.drain_to_ready_into(rows); err != nil {
@@ -572,7 +957,6 @@ fn (c *Conn) read_query_head(preset_cols []ColumnDesc, has_preset_cols bool) (*R
 			if len(payload) >= 1 {
 				c.tx_status = payload[0]
 			}
-			c.last_used_ns = time.monotonic_now()
 			c.busy = false
 			if first_err != nil {
 				return nil, first_err
@@ -615,7 +999,6 @@ fn (c *Conn) drain_to_ready_into(r *Rows) error {
 				return protocol_error("truncated ReadyForQuery")
 			}
 			c.tx_status = payload[0]
-			c.last_used_ns = time.monotonic_now()
 			return nil
 		default:
 			c.broken = true
@@ -628,14 +1011,14 @@ fn (c *Conn) drain_to_ready_into(r *Rows) error {
 // Rows streams result rows from a PostgreSQL query.
 // Always call `close` when done to ensure the connection is returned to its pool.
 pub type Rows struct {
-	conn       *Conn
-	cols       []ColumnDesc
-	cur_row    []data_field
-	cmd_tag    CommandTag
-	last_err   error
-	done       bool
-	released   bool
-	on_release fn(*Conn) void
+	conn     *Conn
+	cols     []ColumnDesc
+	cur_row  []data_field
+	cmd_tag  CommandTag
+	last_err error
+	done     bool
+	released bool
+	pool     *Pool
 }
 
 // columns returns metadata for each column in the result set.
@@ -660,10 +1043,10 @@ fn (r *Rows) finish() void {
 		r.released = true
 		if r.conn != nil {
 			r.conn.busy = false
-			if r.on_release != nil {
-				cb := r.on_release
-				r.on_release = nil
-				cb(r.conn)
+			if r.pool != nil {
+				p := r.pool
+				r.pool = nil
+				p.release(r.conn)
 			}
 		}
 	}
@@ -686,20 +1069,20 @@ pub fn (r *Rows) next() bool {
 		}
 		switch kind {
 		case be_data_row:
-			fields, perr := parse_data_row(payload)
+			fields, perr := parse_data_row_into(payload, r.conn.row_fields)
 			if perr != nil {
 				r.conn.broken = true
 				r.last_err = perr
 				r.finish()
 				return false
 			}
+			r.conn.row_fields = fields
 			r.cur_row = fields
 			return true
 		case be_command_complete:
-			cur := cursor{data: payload}
-			raw, rerr := cur.read_cstring()
+			ctag, rerr := parse_command_tag_bytes(payload)
 			if rerr == nil {
-				r.cmd_tag = parse_command_tag(raw)
+				r.cmd_tag = ctag
 			}
 		case be_empty_query, be_no_data, be_portal_suspended:
 		// Continue until ReadyForQuery.
@@ -722,7 +1105,6 @@ pub fn (r *Rows) next() bool {
 				r.last_err = protocol_error("truncated ReadyForQuery")
 			} else {
 				r.conn.tx_status = payload[0]
-				r.conn.last_used_ns = time.monotonic_now()
 			}
 			r.finish()
 			return false
@@ -825,11 +1207,13 @@ pub fn (r *Rows) all_values() iter.Seq<[]Value> {
 
 // Stmt represents a server-side prepared statement bound to a `*Conn`.
 pub type Stmt struct {
-	conn   *Conn
-	name   str
-	params []u32
-	cols   []ColumnDesc
-	closed bool
+	conn        *Conn
+	name        str
+	params      []u32
+	cols        []ColumnDesc
+	result_fmts []i16
+	result_cols []ColumnDesc
+	closed      bool
 }
 
 // prepare parses and describes a SQL statement on `c`.
@@ -839,6 +1223,7 @@ pub fn (c *Conn) prepare(sql str) (*Stmt, error) {
 	name := "baf_pg_stmt_" + strconv.itoa(c.next_stmt_id)
 
 	c.wbuf.reset()
+	c.append_pending_closes()
 	try append_parse_msg(&c.wbuf, name, sql, nil)
 	try append_describe_msg(&c.wbuf, 'S', name)
 	append_sync_msg(&c.wbuf)
@@ -848,7 +1233,6 @@ pub fn (c *Conn) prepare(sql str) (*Stmt, error) {
 		c.busy = false
 		return nil, err
 	}
-	defer c.clear_busy()
 
 	var param_oids []u32
 	var cols []ColumnDesc
@@ -857,15 +1241,17 @@ pub fn (c *Conn) prepare(sql str) (*Stmt, error) {
 	for {
 		kind, payload, err := c.read_msg()
 		if err != nil {
+			c.busy = false
 			return nil, err
 		}
 		switch kind {
-		case be_parse_complete, be_no_data:
+		case be_parse_complete, be_close_complete, be_no_data:
 		// Continue.
 		case be_param_desc:
 			oids, perr := parse_param_description(payload)
 			if perr != nil {
 				c.broken = true
+				c.busy = false
 				return nil, perr
 			}
 			param_oids = oids
@@ -873,6 +1259,7 @@ pub fn (c *Conn) prepare(sql str) (*Stmt, error) {
 			parsed, rerr := parse_row_description(payload)
 			if rerr != nil {
 				c.broken = true
+				c.busy = false
 				return nil, rerr
 			}
 			cols = parsed
@@ -892,24 +1279,30 @@ pub fn (c *Conn) prepare(sql str) (*Stmt, error) {
 		case be_ready:
 			if len(payload) < 1 {
 				c.broken = true
+				c.busy = false
 				return nil, protocol_error("truncated ReadyForQuery")
 			}
 			c.tx_status = payload[0]
-			c.last_used_ns = time.monotonic_now()
+			c.busy = false
 			if first_err != nil {
 				return nil, first_err
 			}
+			rfmts, rcols := build_result_formats(cols)
 			return &Stmt{
 				conn: c,
 				name: name,
 				params: param_oids,
 				cols: cols,
+				result_fmts: rfmts,
+				result_cols: rcols,
 			}, nil
 		default:
 			c.broken = true
+			c.busy = false
 			return nil, protocol_error("unexpected message during prepare")
 		}
 	}
+	c.busy = false
 	return nil, nil
 }
 
@@ -929,10 +1322,15 @@ pub fn (s *Stmt) exec(args ...any) (CommandTag, error) {
 		return CommandTag{}, err_closed()
 	}
 	try s.conn.check_ready()
-	params, _ := try encode_params(args)
+	if len(args) > 0 {
+		try s.conn.pbuf.encode_args(args, s.params)
+	} else {
+		s.conn.pbuf.reset()
+	}
 
 	s.conn.wbuf.reset()
-	try append_bind_msg(&s.conn.wbuf, "", s.name, params, nil)
+	s.conn.append_pending_closes()
+	try append_bind_scratch_msg(&s.conn.wbuf, "", s.name, &s.conn.pbuf, nil)
 	try append_execute_msg(&s.conn.wbuf, "", 0)
 	append_sync_msg(&s.conn.wbuf)
 
@@ -950,10 +1348,15 @@ pub fn (s *Stmt) query(args ...any) (*Rows, error) {
 		return nil, err_closed()
 	}
 	try s.conn.check_ready()
-	params, _ := try encode_params(args)
+	if len(args) > 0 {
+		try s.conn.pbuf.encode_args(args, s.params)
+	} else {
+		s.conn.pbuf.reset()
+	}
 
 	s.conn.wbuf.reset()
-	try append_bind_msg(&s.conn.wbuf, "", s.name, params, nil)
+	s.conn.append_pending_closes()
+	try append_bind_scratch_msg(&s.conn.wbuf, "", s.name, &s.conn.pbuf, s.result_fmts)
 	try append_execute_msg(&s.conn.wbuf, "", 0)
 	append_sync_msg(&s.conn.wbuf)
 
@@ -962,7 +1365,7 @@ pub fn (s *Stmt) query(args ...any) (*Rows, error) {
 		s.conn.busy = false
 		return nil, err
 	}
-	return s.conn.read_query_head(s.cols, true)
+	return s.conn.read_query_head(s.result_cols, true)
 }
 
 // close deallocates the prepared statement on the server.
@@ -992,15 +1395,18 @@ pub fn (s *Stmt) close() error {
 // Transactions.
 
 fn build_begin_sql(opts TxOptions) str {
+	if opts.isolation == .server_default && opts.access_mode == .server_default && opts.deferrable == .server_default {
+		return "BEGIN"
+	}
 	return "BEGIN" + opts.isolation.sql_clause() + opts.access_mode.sql_clause() + opts.deferrable.sql_clause()
 }
 
 // Tx represents an open PostgreSQL transaction.
 // Call `commit` or `rollback` (safe to `defer tx.rollback()`) to finish it.
 pub type Tx struct {
-	conn       *Conn
-	done       bool
-	on_release fn(*Conn) void
+	conn *Conn
+	done bool
+	pool *Pool
 }
 
 // begin starts a transaction with server-default options.
@@ -1010,6 +1416,13 @@ pub fn (c *Conn) begin() (*Tx, error) {
 
 // begin_options starts a transaction configured by `opts`.
 pub fn (c *Conn) begin_options(opts TxOptions) (*Tx, error) {
+	if opts.isolation == .server_default && opts.access_mode == .server_default && opts.deferrable == .server_default {
+		_, err := c.exec_simple_msg(begin_query_msg[:])
+		if err != nil {
+			return nil, err
+		}
+		return &Tx{conn: c}, nil
+	}
 	_, err := c.exec(build_begin_sql(opts))
 	if err != nil {
 		return nil, err
@@ -1035,10 +1448,10 @@ pub fn (c *Conn) with_tx_options(opts TxOptions, f fn(*Tx) error) error {
 
 fn (tx *Tx) release() void {
 	tx.done = true
-	if tx.on_release != nil {
-		cb := tx.on_release
-		tx.on_release = nil
-		cb(tx.conn)
+	if tx.pool != nil {
+		p := tx.pool
+		tx.pool = nil
+		p.release(tx.conn)
 	}
 }
 
@@ -1063,7 +1476,7 @@ pub fn (tx *Tx) commit() error {
 	if tx == nil || tx.done {
 		return errors.new("pg: transaction is closed")
 	}
-	tag, err := tx.conn.exec("COMMIT")
+	tag, err := tx.conn.exec_simple_msg(commit_query_msg[:])
 	tx.release()
 	if err != nil {
 		return err
@@ -1089,11 +1502,11 @@ pub fn (tx *Tx) rollback() error {
 	if !tx.conn.closed && !tx.conn.broken {
 		if task.canceled() {
 			err = task.shield(time.seconds(5), (s task.Scope) error => {
-				_, rerr := tx.conn.exec("ROLLBACK")
+				_, rerr := tx.conn.exec_simple_msg(rollback_query_msg[:])
 				return rerr
 			})
 		} else {
-			_, err = tx.conn.exec("ROLLBACK")
+			_, err = tx.conn.exec_simple_msg(rollback_query_msg[:])
 		}
 		if err != nil {
 			tx.conn.broken = true

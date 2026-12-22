@@ -26,6 +26,23 @@ fn test_command_tag_parsing(t *testing.T) void {
 
 	empty := parse_command_tag("")
 	t.assert(empty.command == "" && empty.rows_affected == 0, "empty tag mismatch")
+
+	b_sel, err := parse_command_tag_bytes([]u8("SELECT 100\0"))
+	t.assert(err == nil && b_sel.command == "SELECT" && b_sel.rows_affected == 100, "bytes SELECT tag mismatch")
+	b_upd, err := parse_command_tag_bytes([]u8("UPDATE 1\0"))
+	t.assert(err == nil && b_upd.command == "UPDATE" && b_upd.rows_affected == 1, "bytes UPDATE tag mismatch")
+	b_ins, err := parse_command_tag_bytes([]u8("INSERT 0 7\0"))
+	t.assert(err == nil && b_ins.command == "INSERT" && b_ins.rows_affected == 7, "bytes INSERT tag mismatch")
+	b_beg, err := parse_command_tag_bytes([]u8("BEGIN\0"))
+	t.assert(err == nil && b_beg.command == "BEGIN" && b_beg.rows_affected == 0, "bytes BEGIN tag mismatch")
+	b_com, err := parse_command_tag_bytes([]u8("COMMIT\0"))
+	t.assert(err == nil && b_com.command == "COMMIT" && b_com.rows_affected == 0, "bytes COMMIT tag mismatch")
+	b_rb, err := parse_command_tag_bytes([]u8("ROLLBACK\0"))
+	t.assert(err == nil && b_rb.command == "ROLLBACK" && b_rb.rows_affected == 0, "bytes ROLLBACK tag mismatch")
+	b_ddl, err := parse_command_tag_bytes([]u8("CREATE TABLE\0"))
+	t.assert(err == nil && b_ddl.command == "CREATE TABLE" && b_ddl.rows_affected == 0, "bytes CREATE TABLE tag mismatch")
+	_, bad_err := parse_command_tag_bytes([]u8("SELECT 1"))
+	t.assert(bad_err != nil, "expected error for unterminated command tag")
 }
 
 fn test_error_fields_parsing(t *testing.T) void {
