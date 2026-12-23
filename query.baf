@@ -3,14 +3,27 @@ import (
 	"iter"
 )
 
-// Column overrides the result column name for a public struct field or skips it.
-pub attr type Column struct {
-	pub name str
-	pub skip bool
+attr type Column struct {
+	name str
+	skip bool
+}
+
+// Reads a public struct field from the result column called name, instead of
+// the one with the field's own name.
+pub attr fn column(name str) Column {
+	if name == "" {
+		panic("the column name must not be empty")
+	}
+	return Column{name: name}
+}
+
+// Leaves a public struct field out of typed queries, which keep its zero value.
+pub attr fn skip() Column {
+	return Column{skip: true}
 }
 
 // query lazily executes SQL and streams rows into structs of type T using their
-// public field names and Column attributes. Use `try for` to iterate results.
+// public field names, `@pg.column("...")` and `@pg.skip()`. Use `try for` to iterate results.
 pub fn (c *Conn) query<T>(sql str, args ...any) iter.TrySeq<T> {
 	return yield => {
 		rows := try c.query_raw(sql, ...args)
@@ -44,6 +57,8 @@ pub fn (s *Stmt) query<T>(args ...any) iter.TrySeq<T> {
 }
 
 fn consume_typed<T>(rows *Rows, yield fn(T) bool) error {
+	// Closing twice is harmless. This one is for a panic in yield or a Decoder.
+	defer rows.close()
 	if rows.err() != nil {
 		return rows.close()
 	}

@@ -6,10 +6,10 @@ import (
 
 type fallible_user struct {
 	pub name str
-	@Column{name: "user_id"}
+	@column("user_id")
 	pub id  i64
 	pub bio Nullable<str>
-	@Column{skip: true}
+	@skip()
 	pub skipped str
 	hidden      str
 }

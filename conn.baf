@@ -120,9 +120,22 @@ fn connect_once(cfg Config) (*Conn, error) {
 	return dial_and_startup(cfg, try_ssl)
 }
 
+// Closes a connection that is still being set up, unless conn becomes nil.
+type conn_guard struct {
+	conn net.Conn
+}
+
+fn (g *conn_guard) close() void {
+	if g.conn != nil {
+		_ = g.conn.close()
+	}
+}
+
 fn dial_and_startup(cfg Config, attempt_ssl bool) (*Conn, error) {
 	addr := format_dial_addr(cfg.host, cfg.port)
 	raw := try net.dial("tcp", addr)
+	guard := conn_guard{conn: raw}
+	defer guard.close()
 
 	var transport net.Conn = raw
 	var tls_state *tls.ConnectionState
@@ -130,31 +143,19 @@ fn dial_and_startup(cfg Config, attempt_ssl bool) (*Conn, error) {
 
 	if attempt_ssl {
 		ssl_req := build_ssl_request()
-		if err := write_all(raw, ssl_req); err != nil {
-			_ = raw.close()
-			return nil, err
-		}
-		resp, err := reader.read_byte()
-		if err != nil {
-			_ = raw.close()
-			return nil, err
-		}
+		try write_all(raw, ssl_req)
+		resp := try reader.read_byte()
 		if resp == 'S' {
-			upgraded, state, tls_err := upgrade_tls(raw, cfg.host, cfg.ssl_mode, cfg.tls_config)
-			if tls_err != nil {
-				_ = raw.close()
-				return nil, tls_err
-			}
+			upgraded, state := try upgrade_tls(raw, cfg.host, cfg.ssl_mode, cfg.tls_config)
 			transport = upgraded
+			guard.conn = upgraded
 			tls_state = state
 			reader = new_wire_reader(upgraded, cfg.max_message_bytes)
 		} else if resp == 'N' {
 			if cfg.ssl_mode != .prefer {
-				_ = raw.close()
 				return nil, errors.new("pg: server does not support SSL")
 			}
 		} else {
-			_ = raw.close()
 			return nil, protocol_error("unexpected response to SSLRequest")
 		}
 	}
@@ -180,11 +181,8 @@ fn dial_and_startup(cfg Config, attempt_ssl bool) (*Conn, error) {
 		on_notice: cfg.on_notice,
 	}
 
-	if err := conn.startup(cfg); err != nil {
-		conn.closed = true
-		_ = transport.close()
-		return nil, err
-	}
+	try conn.startup(cfg)
+	guard.conn = nil
 	return conn, nil
 }
 
@@ -1179,6 +1177,7 @@ fn (r *Rows) close_with_error(err error) error {
 // to propagate query and cleanup errors. It closes the cursor on early exit.
 pub fn (r *Rows) all() iter.TrySeq<*Rows> {
 	return yield => {
+		defer r.close()
 		for r.next() {
 			if !yield(r) {
 				break
@@ -1192,6 +1191,7 @@ pub fn (r *Rows) all() iter.TrySeq<*Rows> {
 // `[]Value`. It closes the cursor and propagates decoding and cleanup errors.
 pub fn (r *Rows) all_values() iter.TrySeq<[]Value> {
 	return yield => {
+		defer r.close()
 		for r.next() {
 			vals, err := r.values()
 			if err != nil {
@@ -1440,11 +1440,9 @@ pub fn (c *Conn) with_tx(f fn(*Tx) error) error {
 // with_tx_options executes `f` inside a transaction configured by `opts`.
 pub fn (c *Conn) with_tx_options(opts TxOptions, f fn(*Tx) error) error {
 	tx := try c.begin_options(opts)
-	err := f(tx)
-	if err != nil {
-		_ = tx.rollback()
-		return err
-	}
+	// Does nothing after commit. Also runs if f panics inside `task.contain`.
+	defer tx.rollback()
+	try f(tx)
 	return tx.commit()
 }
 

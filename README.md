@@ -25,7 +25,7 @@ import (
 )
 
 type User struct {
-	@pg.Column{name: "user_id"}
+	@pg.column("user_id")
 	pub id   i64
 	pub name str
 	pub bio  pg.Nullable<str>
@@ -64,7 +64,7 @@ fn main() error {
 
 `Nullable<T>` defaults to `.null`. Use `pg.Nullable<str>.value("hello")` to bind a present value or `pg.Nullable<str>.null` to bind SQL NULL. Read the value with `get()`, provide a fallback with `user.bio.get() or "none"`, or check for SQL NULL with `is_null()`.
 
-Typed queries match public struct fields to returned column names regardless of column order. Use `@pg.Column{name: "..."}` to override the name or `@pg.Column{skip: true}` to skip a field. Missing or ambiguous mapped columns return an error. Extra result columns are ignored.
+Typed queries match public struct fields to returned column names regardless of column order. Use `@pg.column("...")` to override the name or `@pg.skip()` to skip a field. Missing or ambiguous mapped columns return an error. Extra result columns are ignored.
 
 `query<T>()` is available on connections, pools, transactions, and prepared statements. It executes when iteration begins, and `try for` propagates query, decoding, and cleanup errors, including after an early `break`.
 
@@ -90,4 +90,5 @@ fn list_users_raw(pool *pg.Pool) error {
 - Baf's `net/tls` supports TLS 1.3 only.
 - MD5 password authentication and Unix domain sockets are intentionally not supported.
 - Config-only API (`pg.connect`, `pg.open_pool`).
-- Requires a Baf compiler with fallible push iterators (`iter.TrySeq` and `try for`).
+- With a Baf release that has `task.contain` (after 0.0.8), a contained panic does not leak pooled connections: `with_tx` rolls back, and typed queries and row iterators close their result set. After `query_raw()`, `begin()` or `prepare()`, use `defer` to clean up.
+- Requires Baf 0.0.8 or later.

@@ -32,6 +32,22 @@ pub type Pool struct {
 	closed    bool
 }
 
+// A hold on one of the pool's connections, or on a slot for one that is being
+// opened. Deferring `end` gives it back on errors, and on panics that
+// `task.contain` contains.
+type pool_lease struct {
+	pool *Pool
+	conn *Conn
+	slot bool
+}
+
+fn (l *pool_lease) end() void {
+	if l.slot {
+		l.pool.release_slot()
+	}
+	l.pool.release(l.conn)
+}
+
 // open_pool creates a connection pool configured by `cfg`.
 // When `cfg.min_conns > 0`, that many connections are opened eagerly; if any
 // fails, already-opened connections are closed and the error is returned.
@@ -151,22 +167,7 @@ fn (p *Pool) acquire() (*Conn, error) {
 			return picked, nil
 		}
 		if should_dial {
-			c, err := connect(p.conn_cfg)
-			if err != nil {
-				var wake *pool_waiter
-				p.mu.lock()
-				p.total--
-				wake = p.pop_waiter_locked()
-				if wake != nil {
-					wake.retry = true
-				}
-				p.mu.unlock()
-				if wake != nil {
-					wake.wg.done()
-				}
-				return nil, err
-			}
-			return c, nil
+			return p.dial()
 		}
 
 		waiter.wg.wait()
@@ -183,6 +184,29 @@ fn (p *Pool) acquire() (*Conn, error) {
 		return nil, err_closed()
 	}
 	return nil, err_closed()
+}
+
+// Opens a connection in a slot that the caller counted in p.total.
+fn (p *Pool) dial() (*Conn, error) {
+	lease := pool_lease{pool: p, slot: true}
+	defer lease.end()
+	c := try connect(p.conn_cfg)
+	lease.slot = false
+	return c, nil
+}
+
+// Gives up the slot of a connection that was not opened, and lets a waiter try.
+fn (p *Pool) release_slot() void {
+	p.mu.lock()
+	p.total--
+	wake := p.pop_waiter_locked()
+	if wake != nil {
+		wake.retry = true
+	}
+	p.mu.unlock()
+	if wake != nil {
+		wake.wg.done()
+	}
 }
 
 fn (p *Pool) release(c *Conn) void {
@@ -226,33 +250,29 @@ fn (p *Pool) release(c *Conn) void {
 // ping acquires a connection, sends a lightweight ping, and returns it to the pool.
 pub fn (p *Pool) ping() error {
 	c := try p.acquire()
-	err := c.ping()
-	p.release(c)
-	return err
+	defer p.release(c)
+	return c.ping()
 }
 
 // exec acquires a connection, executes a SQL statement, and releases it.
 pub fn (p *Pool) exec(sql str, args ...any) (CommandTag, error) {
 	c := try p.acquire()
-	tag, err := c.exec(sql, ...args)
-	p.release(c)
-	return tag, err
+	defer p.release(c)
+	return c.exec(sql, ...args)
 }
 
 // query_raw acquires a connection and executes a SQL query.
 // The connection is returned to the pool when `rows.close()` completes or iteration ends.
 pub fn (p *Pool) query_raw(sql str, args ...any) (*Rows, error) {
 	c := try p.acquire()
-	rows, err := c.query_raw(sql, ...args)
-	if err != nil {
-		p.release(c)
-		return nil, err
-	}
+	lease := pool_lease{pool: p, conn: c}
+	defer lease.end()
+	rows := try c.query_raw(sql, ...args)
 	if rows.done {
-		p.release(c)
 		rows.released = true
 	} else {
 		rows.pool = p
+		lease.conn = nil
 	}
 	return rows, nil
 }
@@ -266,12 +286,11 @@ pub fn (p *Pool) begin() (*Tx, error) {
 // The connection returns to the pool when `commit` or `rollback` is called.
 pub fn (p *Pool) begin_options(opts TxOptions) (*Tx, error) {
 	c := try p.acquire()
-	tx, err := c.begin_options(opts)
-	if err != nil {
-		p.release(c)
-		return nil, err
-	}
+	lease := pool_lease{pool: p, conn: c}
+	defer lease.end()
+	tx := try c.begin_options(opts)
 	tx.pool = p
+	lease.conn = nil
 	return tx, nil
 }
 
@@ -284,11 +303,9 @@ pub fn (p *Pool) with_tx(f fn(*Tx) error) error {
 // with_tx_options executes `f` inside a pooled transaction configured by `opts`.
 pub fn (p *Pool) with_tx_options(opts TxOptions, f fn(*Tx) error) error {
 	tx := try p.begin_options(opts)
-	err := f(tx)
-	if err != nil {
-		_ = tx.rollback()
-		return err
-	}
+	// Does nothing after commit. Also runs if f panics inside `task.contain`.
+	defer tx.rollback()
+	try f(tx)
 	return tx.commit()
 }
 
